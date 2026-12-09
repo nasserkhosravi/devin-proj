@@ -1469,6 +1469,26 @@ Added 2026-11-19 for the features on `presenter-release-4.11.0` (issues #137, #1
 - Status: NEW-ONLY (#137)
 - E2E: yes for "no screen" (the not-exported case needs a real client app).
 
+**LAUNCH-06 — Home-screen shortcuts**
+- "Add to Home screen" sits under "Launch" (enabled only when a client is selected and the input is valid) and as an
+  icon button with a tooltip/content description on every saved launch. Both open a naming dialog titled "Add to Home
+  screen": the client icon (or `ic_logo`), a single-line "Shortcut name" prefilled with the client label or package
+  ID, and "Your launcher will ask to add this shortcut." Confirmation is disabled for a blank trimmed name; Cancel
+  requests nothing. A late-arriving client label replaces the untouched package-ID default but never an edited draft.
+- Confirming builds a pinned shortcut with a fresh UUID, the trimmed name, and the exact direct launch payload
+  (`ACTION_VIEW` to the deeplink, `setPackage(clientId)`, the optional JSON object as a String extra). It does not
+  launch the client, save a launch, or change form/editing state. The shortcut is an independent snapshot: editing or
+  deleting the saved entry afterwards leaves it launching its original values.
+- Feedback is request-only: "Shortcut request sent to your launcher" (never "added"), "Your launcher doesn't support
+  adding shortcuts", or "Couldn't request a home-screen shortcut"; all leave inputs and saved entries unchanged. A
+  cancelled system confirmation shows no success claim. Legacy API 24-25 pinning is best effort via
+  `ShortcutManagerCompat`, using the `INSTALL_SHORTCUT` permission capped at `maxSdkVersion=25`.
+- New: `P/launcher/HomeScreenShortcuts.kt`; `P/launcher/AppLauncher.kt` (`clientLaunchIntent`);
+  `P/launcher/LauncherViewModel.kt`; `P/launcher/LauncherScreen.kt`
+- Status: NEW-ONLY (#198)
+- E2E: manual/device only (needs a stock launcher plus an installed client); no authorized automated E2E covers the
+  placement or the direct launch.
+
 **LIST-37 — Quiet refresh on return**
 - When the user comes back to the log list (Home then the launcher, or back from Settings; not on the first start or
   a recreation), Then logs written meanwhile that match the selected filter and search are added at the top
