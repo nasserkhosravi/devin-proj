@@ -93,6 +93,7 @@ class StarterActivity : BaseActivity() {
                     clients = clients,
                     clientInfo = clientInfo,
                     onClientClick = { onSelectClient(it, ClientOpenSource.LIST) },
+                    onClientLauncherClick = { onSelectClient(it, ClientOpenSource.LIST_LAUNCHER, openLauncher = true) },
                     areNotificationsEnabled = areNotificationsEnabled,
                     onNotificationsDisabledClick = ::openNotificationSettings,
                     isRefreshing = isRefreshing,
