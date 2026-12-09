@@ -139,7 +139,7 @@ class LogActivity : BaseActivity() {
     @Composable
     private fun LogNavHost() {
         val navController = rememberNavController()
-        NavHost(navController = navController, startDestination = ROUTE_LOGS) {
+        NavHost(navController = navController, startDestination = intent.getStringExtra(EXTRA_START_DESTINATION) ?: ROUTE_LOGS) {
             composable(ROUTE_LOGS) { LogsDestination(navController) }
             composable(ROUTE_LAUNCHER) {
                 // Scoped to this back-stack entry: a fresh page (and manifest scan) each time it is opened.
@@ -538,11 +538,12 @@ class LogActivity : BaseActivity() {
 
     companion object {
         const val EXTRA_TARGET_TAG = "targetTag"
+        const val EXTRA_START_DESTINATION = "start_destination"
         private const val STATE_FILTER_ID = "state_filter_id"
         private const val STATE_SEARCH_TEXT = "state_search_text"
-        private const val ROUTE_LOGS = "logs"
+        const val ROUTE_LOGS = "logs"
         private const val ROUTE_EXPORT = "export"
-        private const val ROUTE_LAUNCHER = "launcher"
+        const val ROUTE_LAUNCHER = "launcher"
         private const val CALLBACK_ID_REFRESH = "refresh"
         private const val CALLBACK_ID_EDIT_FILTER = "edit_filter"
         private const val CALLBACK_ID_ADD_FILTER = "filter_add"
