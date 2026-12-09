@@ -2,6 +2,8 @@ package com.khosravi.devin.present.present.http
 
 internal data class HttpResponseSaveTarget(val mimeType: String, val extension: String)
 
+internal fun createBodyFileNameForExport(dateData: String, extension: String): String = "Devin_${dateData}.${extension}"
+
 private val FALLBACK_TARGET = HttpResponseSaveTarget("text/plain", "txt")
 
 internal fun httpResponseSaveTarget(mimeType: String?): HttpResponseSaveTarget {

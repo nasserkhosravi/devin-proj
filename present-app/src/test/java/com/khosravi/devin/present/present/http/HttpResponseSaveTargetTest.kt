@@ -24,4 +24,7 @@ class HttpResponseSaveTargetTest {
         assertEquals(HttpResponseSaveTarget("text/plain", "txt"), httpResponseSaveTarget(null))
         assertEquals(HttpResponseSaveTarget("text/plain", "txt"), httpResponseSaveTarget(""))
     }
+    @Test fun `file name follows Devin export pattern with extension`() {
+        assertEquals("Devin_2026-12-09_10-30.json", createBodyFileNameForExport("2026-12-09_10-30", "json"))
+    }
 }

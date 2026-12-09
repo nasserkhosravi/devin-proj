@@ -177,6 +177,8 @@ class HttpLogDetailActivity : AppCompatActivity() {
             HttpDetailAction.CopyResponseContent -> copyBodyToClipboard(detailData.responseBody)
             HttpDetailAction.CopyRequestContent -> copyBodyToClipboard(detailData.requestBody)
             HttpDetailAction.SaveHarJson -> requestFileUriForHarSave(getString(R.string.menu_http_save_har_as_json))
+            // Temporary compile-only arm; Task 3 wires the real save-response flow here.
+            HttpDetailAction.SaveResponseContent -> Unit
         }
     }
 
@@ -188,6 +190,7 @@ class HttpLogDetailActivity : AppCompatActivity() {
         HttpDetailAction.CopyResponseContent -> "copy_response_body"
         HttpDetailAction.CopyRequestContent -> "copy_request_body"
         HttpDetailAction.SaveHarJson -> "save_har"
+        HttpDetailAction.SaveResponseContent -> "save_response_body"
     }
 
     private fun copyBodyToClipboard(text: String?) {
