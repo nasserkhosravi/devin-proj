@@ -68,7 +68,8 @@ class HttpLogDetailActivity : AppCompatActivity() {
         applyEdgeToEdge()
         getAppComponent().inject(this)
 
-        pendingSave = savedInstanceState?.getString(KEY_PENDING_SAVE)?.let(HttpDetailAction::valueOf)
+        pendingSave = savedInstanceState?.getString(KEY_PENDING_SAVE)
+            ?.let { name -> HttpDetailAction.entries.firstOrNull { it.name == name } }
 
         val logId = LogId(intent.getLongExtraOrFail(KEY_LOG_ID))
 
