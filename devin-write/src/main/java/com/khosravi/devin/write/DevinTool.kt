@@ -2,30 +2,32 @@ package com.khosravi.devin.write
 
 import android.content.ComponentName
 import android.content.Context
+import android.content.Intent
 import android.content.pm.ApplicationInfo
 import android.content.pm.PackageManager
 import android.util.Log
 import com.khosravi.devin.api.DevinImageLogger
-import com.khosravi.devin.write.api.DevinLogCore
 import com.khosravi.devin.api.DevinLogger
 import com.khosravi.devin.read.DevinUriHelper
+import com.khosravi.devin.write.api.DevinLogCore
+import com.khosravi.devin.write.room.DevinDB
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
-import java.lang.Exception
+import java.util.concurrent.TimeUnit
 
 class DevinTool private constructor(
     val logger: DevinLogger?,
     val imageLogger: DevinImageLogger?,
-    private val logCore: DevinLogCore? = null,
+    private val logCore: LogCore? = null,
     private val isInstalledDevinContentProvider: Boolean?,
+    private val inAppContext: Context? = null,
 ) {
-
-    private fun putClient(appContext: Context, packageName: String, presenterConfig: JSONObject?) {
-        appContext.contentResolver.insert(
-            DevinUriHelper.getClientListUri(),
-            DevinContentProvider.contentValuePutClient(packageName, presenterConfig)
-        )
-    }
 
     /**
      * Whether a Devin presenter application (one hosting the Devin `ContentProvider`, e.g. the
@@ -33,9 +35,7 @@ class DevinTool private constructor(
      * actually being consumed somewhere:
      * - `true`: a presenter is installed - this app registered itself as a client and written
      *   logs can be read by it.
-     * - `false`: no presenter found - registering the client failed, so written logs go nowhere.
-     *   [logger] and [imageLogger] still accept calls; they're just not persisted anywhere a
-     *   presenter can see.
+     * - `false`: Devin did not register with a presenter. The in-app store can still receive logs.
      * - `null`: the state is unknown because Devin was initialized with `isEnable = false`, in
      *   which case no attempt was made to reach a provider.
      *
@@ -49,6 +49,15 @@ class DevinTool private constructor(
      */
     fun connectPlugin(action: (logCore: DevinLogCore) -> Unit) {
         logCore?.let { action.invoke(it) }
+    }
+
+    /** Prepares the Android share chooser for the client menu to launch. */
+    suspend fun prepareLogReport(preset: LogReportPreset): Intent? {
+        val context = inAppContext ?: return null
+        return withContext(Dispatchers.IO) {
+            logCore?.awaitPendingWrites(1_000)
+            InAppLogReport.prepare(context, preset)
+        }
     }
 
     /**
@@ -150,6 +159,7 @@ class DevinTool private constructor(
         //sync API to no-op version
         private const val TAG = "DevinTool"
 
+        @Volatile
         private var instance: DevinTool? = null
 
 
@@ -158,29 +168,74 @@ class DevinTool private constructor(
             isEnable: Boolean,
             presenterConfig: JSONObject?,
             trustedPresenters: List<TrustedPresenter>,
+            inAppStore: InAppStoreConfig?,
         ): DevinTool {
             val packageName = appContext.packageName
-            val verifier = trustedPresenters.takeIf { it.isNotEmpty() }?.let { PresenterVerifier(appContext, it) }
-            val devinTool = if (isEnable) {
-                val logCore = LogCore(appContext, true, verifier)
-                DevinTool(LoggerImpl(logCore), DevinImageLoggerImpl(logCore), logCore, true)
-            } else DevinTool(null, null, null, null)
-
             if (!isEnable) {
                 disableComponent(appContext, packageName, DevinContentProvider::class.java.name)
-            } else if (verifier != null && !verifier.isAllowed()) {
-                // Not even registered: the presenter config can hold the log password.
-                return DevinTool(null, null, null, false)
-            } else {
-                try {
-                    devinTool.putClient(appContext, packageName, presenterConfig)
+                return DevinTool(null, null, null, null)
+            }
+
+            val localAuthority = inAppStore?.let {
+                val authority = DevinInAppContentProvider.authority(appContext)
+                val provider = appContext.packageManager.resolveContentProvider(authority, 0)
+                check(provider?.packageName == packageName &&
+                    provider.name == DevinInAppContentProvider::class.java.name && !provider.exported) {
+                    "Declare DevinInAppContentProvider with authority $authority and android:exported=false"
+                }
+                authority
+            }
+            val registrationUri = DevinUriHelper.getClientListUri()
+            if (inAppStore != null && localAuthority != null) {
+                startRetention(appContext, localAuthority, inAppStore)
+            }
+
+            val verifier = trustedPresenters.takeIf { it.isNotEmpty() }?.let { PresenterVerifier(appContext, it) }
+            val hasPresenter = (inAppStore?.mirrorToPresenter != false) &&
+                verifier?.isAllowed() != false && try {
+                    appContext.contentResolver.insert(
+                        registrationUri,
+                        DevinContentProvider.contentValuePutClient(packageName, presenterConfig),
+                    )
+                    true
                 } catch (e: Exception) {
-                    Log.e(TAG, "No Devin receiver found. Please ensure a devin presenter application is installed.")
-                    e.printStackTrace()
-                    return DevinTool(null, null, null, false)
+                    Log.d(TAG, "Devin presenter registration failed", e)
+                    false
+                }
+
+            val presenterCore = if (hasPresenter) LogCore(appContext, true, verifier) else null
+            val logCore = localAuthority?.let { LogCore(appContext, true, authority = it, mirror = presenterCore) }
+                ?: presenterCore
+                ?: return DevinTool(null, null, null, false)
+            return DevinTool(LoggerImpl(logCore), DevinImageLoggerImpl(logCore), logCore, hasPresenter, appContext.takeIf { localAuthority != null })
+        }
+
+        private fun startRetention(appContext: Context, authority: String, config: InAppStoreConfig) {
+            CoroutineScope(Dispatchers.IO).launch {
+                val prefs = appContext.getSharedPreferences("devin-in-app", Context.MODE_PRIVATE)
+                val contentDir = DevinInAppContentProvider.contentDirectoryFor(appContext)
+                var registered = false
+                while (isActive) {
+                    try {
+                        if (!registered) {
+                            val uri = DevinUriHelper.getClientListUri().buildUpon().authority(authority).build()
+                            val values = DevinContentProvider.contentValuePutClient(appContext.packageName, null)
+                            checkNotNull(appContext.contentResolver.insert(uri, values))
+                            registered = true
+                        }
+                        val db = DevinDB.getInAppInstance(appContext).openHelper.writableDatabase
+                        val result = RetentionCleaner(db, contentDir).trim(
+                            config.maxAgeDays, config.maxLogCount, prefs.getLong("lastVacuumAt", 0L),
+                        )
+                        if (result.vacuumed) {
+                            prefs.edit().putLong("lastVacuumAt", System.currentTimeMillis()).apply()
+                        }
+                    } catch (e: Exception) {
+                        Log.w(TAG, "In-app log retention failed", e)
+                    }
+                    delay(TimeUnit.MINUTES.toMillis(5))
                 }
             }
-            return devinTool
         }
 
         fun get(): DevinTool? = instance
@@ -205,9 +260,21 @@ class DevinTool private constructor(
          * An empty list accepts any presenter, which is the behavior of the other [init] overloads.
          */
         fun init(context: Context, isEnable: Boolean?, presenterConfig: JSONObject?, trustedPresenters: List<TrustedPresenter>) {
+            init(context, isEnable, presenterConfig, trustedPresenters, inAppStore = null)
+        }
+
+        /** Opts into client-owned storage. Set [isEnable] to true in a non-debuggable build. */
+        @Synchronized
+        fun init(
+            context: Context,
+            isEnable: Boolean? = null,
+            presenterConfig: JSONObject? = null,
+            trustedPresenters: List<TrustedPresenter> = emptyList(),
+            inAppStore: InAppStoreConfig?,
+        ) {
             if (instance == null) {
-                val fIsEnable: Boolean = isEnable ?: context.isDebuggable()
-                instance = create(context, fIsEnable, presenterConfig, trustedPresenters)
+                val enabled = isEnable ?: context.isDebuggable()
+                instance = create(context.applicationContext, enabled, presenterConfig, trustedPresenters, inAppStore)
             }
         }
 
