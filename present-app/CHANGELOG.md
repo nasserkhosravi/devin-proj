@@ -1,5 +1,8 @@
 # Changelog
 
+## 4.12.0
+- HTTP log detail: save a response body to a file from the overflow menu
+
 ## 4.11.0
 - Group repeated text logs into an expandable row, with a setting to turn it off
 - Show an Open/Copy menu when tapping a link in a log
