@@ -61,15 +61,19 @@ class HttpLogDetailActivity : AppCompatActivity() {
     // Registered unconditionally in onCreate so the result is delivered after a recreation too.
     private lateinit var saveIntentLauncher: ActivityResultLauncher<Intent>
 
+    private var pendingSave: HttpDetailAction? = null
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         applyEdgeToEdge()
         getAppComponent().inject(this)
 
+        pendingSave = savedInstanceState?.getString(KEY_PENDING_SAVE)?.let(HttpDetailAction::valueOf)
+
         val logId = LogId(intent.getLongExtraOrFail(KEY_LOG_ID))
 
         saveIntentLauncher = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) {
-            onSaveHarJsonFileIntentResult(it)
+            onSaveFileIntentResult(it)
         }
 
         setContent {
@@ -91,8 +95,22 @@ class HttpLogDetailActivity : AppCompatActivity() {
         }
     }
 
-    private fun requestFileUriForHarSave(title: String) {
-        val intent = viewModel.createIntentForSave()
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        outState.putString(KEY_PENDING_SAVE, pendingSave?.name)
+    }
+
+    private fun requestSaveFile(action: HttpDetailAction, title: String) {
+        val detailData = viewModel.detailData.value ?: return
+        if (action == HttpDetailAction.SaveResponseContent && detailData.responseBody == null) {
+            Toast.makeText(this, getString(R.string.msg_response_null), Toast.LENGTH_SHORT).show()
+            return
+        }
+        pendingSave = action
+        val intent = when (action) {
+            HttpDetailAction.SaveResponseContent -> viewModel.createIntentForResponseBodySave(detailData)
+            else -> viewModel.createIntentForSave()
+        }
         saveIntentLauncher.launch(Intent.createChooser(intent, title))
     }
 
@@ -156,14 +174,18 @@ class HttpLogDetailActivity : AppCompatActivity() {
         }.flowOn(Dispatchers.Default)
     }
 
-    private fun onSaveHarJsonFileIntentResult(activityResult: ActivityResult) {
-        val value = viewModel.detailData.value ?: return
-        lifecycleScope.launch {
-            toSharableContent(value).flatMapConcat {
-                createFlowForExportFileIntentResult(it, activityResult)
-            }.collect {}
+    private fun onSaveFileIntentResult(activityResult: ActivityResult) {
+        val data = viewModel.detailData.value ?: return
+        when (pendingSave) {
+            HttpDetailAction.SaveResponseContent -> {
+                val body = data.responseBody ?: return
+                lifecycleScope.launch { createFlowForExportFileIntentResult(body, activityResult).collect {} }
+            }
+            else -> lifecycleScope.launch {
+                toSharableContent(data).flatMapConcat { createFlowForExportFileIntentResult(it, activityResult) }.collect {}
+            }
         }
-
+        pendingSave = null
     }
 
     private fun onAction(action: HttpDetailAction) {
@@ -176,9 +198,8 @@ class HttpLogDetailActivity : AppCompatActivity() {
             HttpDetailAction.CopyCurl -> buildAndCopyCURL(detailData)
             HttpDetailAction.CopyResponseContent -> copyBodyToClipboard(detailData.responseBody)
             HttpDetailAction.CopyRequestContent -> copyBodyToClipboard(detailData.requestBody)
-            HttpDetailAction.SaveHarJson -> requestFileUriForHarSave(getString(R.string.menu_http_save_har_as_json))
-            // Temporary compile-only arm; Task 3 wires the real save-response flow here.
-            HttpDetailAction.SaveResponseContent -> Unit
+            HttpDetailAction.SaveHarJson -> requestSaveFile(action, getString(R.string.menu_http_save_har_as_json))
+            HttpDetailAction.SaveResponseContent -> requestSaveFile(action, getString(R.string.menu_http_save_response_content))
         }
     }
 
@@ -209,6 +230,7 @@ class HttpLogDetailActivity : AppCompatActivity() {
 
     companion object {
         private const val KEY_LOG_ID = "log_id"
+        private const val KEY_PENDING_SAVE = "pending_save"
 
         fun startActivity(context: Context, logId: LogId) {
             val intent = Intent(context, HttpLogDetailActivity::class.java).apply {
