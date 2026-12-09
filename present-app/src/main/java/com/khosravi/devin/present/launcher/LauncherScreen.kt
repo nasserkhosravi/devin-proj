@@ -65,6 +65,9 @@ fun LauncherScreen(viewModel: LauncherViewModel, onBack: () -> Unit) {
     val undoLabel = stringResource(R.string.launcher_undo)
     val noHandlerMessage = stringResource(R.string.launcher_failed_no_handler)
     val notExportedMessage = stringResource(R.string.launcher_failed_not_exported)
+    val shortcutRequestedMessage = stringResource(R.string.launcher_shortcut_requested)
+    val shortcutUnsupportedMessage = stringResource(R.string.launcher_shortcut_unsupported)
+    val shortcutFailedMessage = stringResource(R.string.launcher_shortcut_failed)
     LaunchedEffect(viewModel) {
         viewModel.events.collect { event ->
             when (event) {
@@ -78,6 +81,9 @@ fun LauncherScreen(viewModel: LauncherViewModel, onBack: () -> Unit) {
                     val result = snackbarHostState.showSnackbar(deletedMessage, actionLabel = undoLabel)
                     if (result == SnackbarResult.ActionPerformed) viewModel.undoDelete(event.entry)
                 }
+                LauncherEvent.ShortcutRequested -> snackbarHostState.showSnackbar(shortcutRequestedMessage)
+                LauncherEvent.ShortcutUnsupported -> snackbarHostState.showSnackbar(shortcutUnsupportedMessage)
+                LauncherEvent.ShortcutFailed -> snackbarHostState.showSnackbar(shortcutFailedMessage)
             }
         }
     }
