@@ -121,6 +121,9 @@
     <string name="launcher_undo">Undo</string>
     <string name="launcher_failed_no_handler">This app has no screen for that link</string>
     <string name="launcher_failed_not_exported">This app\'s screen for that link can\'t be opened from other apps</string>
+    <string name="launcher_add_to_home_screen">Add to Home screen</string>
+    <string name="launcher_shortcut_name">Shortcut name</string>
+    <string name="launcher_shortcut_explanation">Your launcher will ask to add this shortcut.</string>
     <string name="launcher_shortcut_requested">Shortcut request sent to your launcher</string>
     <string name="launcher_shortcut_unsupported">Your launcher doesn\'t support adding shortcuts</string>
     <string name="launcher_shortcut_failed">Couldn\'t request a home-screen shortcut</string>

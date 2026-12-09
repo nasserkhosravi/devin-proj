@@ -50,6 +50,21 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.window.PopupProperties
+import android.graphics.Bitmap
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.size
+import androidx.compose.material.icons.filled.Add
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.PlainTooltip
+import androidx.compose.material3.TooltipBox
+import androidx.compose.material3.TooltipDefaults
+import androidx.compose.material3.rememberTooltipState
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.unit.dp
 import com.khosravi.devin.present.R
 import com.khosravi.devin.present.uikit.theme.spacing
 
@@ -123,6 +138,7 @@ fun LauncherScreen(viewModel: LauncherViewModel, onBack: () -> Unit) {
                     onValueChange = viewModel::onValueChange,
                     onCancelEdit = viewModel::cancelEdit,
                     onLaunch = { viewModel.launch(context) },
+                    onAddToHomeScreen = viewModel::pinCurrentInput,
                 )
             }
             if (state.entries.isEmpty()) {
@@ -142,9 +158,20 @@ fun LauncherScreen(viewModel: LauncherViewModel, onBack: () -> Unit) {
                     onRelaunch = { viewModel.relaunch(context, entry) },
                     onEdit = { viewModel.edit(entry) },
                     onDelete = { viewModel.delete(entry) },
+                    onAddToHomeScreen = { viewModel.pinSavedLaunch(entry) },
                 )
             }
         }
+    }
+
+    state.shortcutDialog?.let { dialog ->
+        ShortcutNameDialog(
+            dialog = dialog,
+            clientIcon = state.clientIcon,
+            onNameChange = viewModel::onShortcutNameChange,
+            onDismiss = viewModel::dismissShortcutDialog,
+            onConfirm = viewModel::requestShortcutPin,
+        )
     }
 }
 
@@ -157,6 +184,7 @@ private fun LaunchInputs(
     onValueChange: (String) -> Unit,
     onCancelEdit: () -> Unit,
     onLaunch: () -> Unit,
+    onAddToHomeScreen: () -> Unit,
 ) {
     val error = state.inputError
     Column(modifier = Modifier.padding(MaterialTheme.spacing.medium)) {
@@ -210,6 +238,15 @@ private fun LaunchInputs(
                 .padding(top = MaterialTheme.spacing.medium),
         ) {
             Text(stringResource(R.string.launcher_launch))
+        }
+        OutlinedButton(
+            onClick = onAddToHomeScreen,
+            enabled = state.hasClient && error == null,
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(top = MaterialTheme.spacing.small),
+        ) {
+            Text(stringResource(R.string.launcher_add_to_home_screen))
         }
     }
 }
@@ -265,6 +302,7 @@ private fun LaunchEntryCard(
     onRelaunch: () -> Unit,
     onEdit: () -> Unit,
     onDelete: () -> Unit,
+    onAddToHomeScreen: () -> Unit,
 ) {
     Card(
         modifier = Modifier
@@ -296,13 +334,84 @@ private fun LaunchEntryCard(
                     modifier = Modifier.padding(top = MaterialTheme.spacing.xs),
                 )
             }
-            Row(horizontalArrangement = Arrangement.End, modifier = Modifier.fillMaxWidth()) {
+            Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+                Spacer(Modifier.weight(1f))
+                AddToHomeIconButton(onClick = onAddToHomeScreen)
                 TextButton(onClick = onRelaunch) { Text(stringResource(R.string.launcher_relaunch)) }
                 TextButton(onClick = onEdit, enabled = !isEditing) { Text(stringResource(R.string.launcher_edit)) }
                 TextButton(onClick = onDelete) { Text(stringResource(R.string.launcher_delete)) }
             }
         }
     }
+}
+
+/** A saved launch's "add to home screen" action: an icon button with an accessible tooltip and description. */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun AddToHomeIconButton(onClick: () -> Unit) {
+    val label = stringResource(R.string.launcher_add_to_home_screen)
+    TooltipBox(
+        positionProvider = TooltipDefaults.rememberPlainTooltipPositionProvider(),
+        tooltip = { PlainTooltip { Text(label) } },
+        state = rememberTooltipState(),
+    ) {
+        IconButton(onClick = onClick) {
+            Icon(Icons.Default.Add, contentDescription = label)
+        }
+    }
+}
+
+@Composable
+private fun ShortcutNameDialog(
+    dialog: ShortcutDialogState,
+    clientIcon: Bitmap?,
+    onNameChange: (String) -> Unit,
+    onDismiss: () -> Unit,
+    onConfirm: () -> Unit,
+) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        icon = {
+            if (clientIcon != null) {
+                Image(
+                    bitmap = clientIcon.asImageBitmap(),
+                    contentDescription = null,
+                    modifier = Modifier.size(40.dp),
+                )
+            } else {
+                Icon(
+                    painter = painterResource(R.drawable.ic_logo),
+                    contentDescription = null,
+                    modifier = Modifier.size(40.dp),
+                )
+            }
+        },
+        title = { Text(stringResource(R.string.launcher_add_to_home_screen)) },
+        text = {
+            Column {
+                OutlinedTextField(
+                    value = dialog.name,
+                    onValueChange = onNameChange,
+                    label = { Text(stringResource(R.string.launcher_shortcut_name)) },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                Text(
+                    text = stringResource(R.string.launcher_shortcut_explanation),
+                    style = MaterialTheme.typography.bodyMedium,
+                    modifier = Modifier.padding(top = MaterialTheme.spacing.small),
+                )
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = onConfirm, enabled = dialog.name.trim().isNotEmpty()) {
+                Text(stringResource(R.string.launcher_add_to_home_screen))
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text(stringResource(android.R.string.cancel)) }
+        },
+    )
 }
 
 private const val MAX_SUGGESTIONS = 20
