@@ -2,6 +2,7 @@
 
 ## 4.12.0
 - HTTP log detail: save a response body to a file from the overflow menu
+- Client list: open a client's deeplink Launcher straight from its card
 
 ## 4.11.0
 - Group repeated text logs into an expandable row, with a setting to turn it off
