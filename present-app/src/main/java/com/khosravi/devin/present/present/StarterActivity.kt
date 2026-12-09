@@ -93,7 +93,6 @@ class StarterActivity : BaseActivity() {
                     clients = clients,
                     clientInfo = clientInfo,
                     onClientClick = { onSelectClient(it, ClientOpenSource.LIST) },
-                    onClientLauncherClick = { onSelectClient(it, ClientOpenSource.LIST_LAUNCHER, openLauncher = true) },
                     areNotificationsEnabled = areNotificationsEnabled,
                     onNotificationsDisabledClick = ::openNotificationSettings,
                     isRefreshing = isRefreshing,
@@ -239,12 +238,12 @@ class StarterActivity : BaseActivity() {
         }
     }
 
-    private fun onSelectClient(clientData: ClientData, source: ClientOpenSource, openLauncher: Boolean = false) {
+    private fun onSelectClient(clientData: ClientData, source: ClientOpenSource) {
         if (isBlockedByForceUpdate()) return
         viewModel.setSelectedClientId(clientData)
         clientLoginInteractor.onClientSelect(this, clientData) {
             if (it) Analytics.clientOpened(source, isPasswordProtected = clientData.getLogPassword() != null)
-            isRouteSuccessful(it, openLauncher)
+            isRouteSuccessful(it)
         }
     }
 
@@ -327,20 +326,18 @@ class StarterActivity : BaseActivity() {
         }
     }
 
-    private fun isRouteSuccessful(canRoute: Boolean, openLauncher: Boolean = false) {
+    private fun isRouteSuccessful(canRoute: Boolean) {
         // The check may finish while the password sheet is open.
         if (isBlockedByForceUpdate()) return
         if (canRoute) {
-            openNextActivity(this, openLauncher)
+            openNextActivity(this)
         } else {
             clientLoginInteractor.showManyTryPasswordToast(this)
         }
     }
 
-    private fun openNextActivity(activity: AppCompatActivity, openLauncher: Boolean = false) {
-        activity.startActivity(Intent(activity, LogActivity::class.java).apply {
-            if (openLauncher) putExtra(LogActivity.EXTRA_START_DESTINATION, LogActivity.ROUTE_LAUNCHER)
-        })
+    private fun openNextActivity(activity: AppCompatActivity) {
+        activity.startActivity(Intent(activity, LogActivity::class.java))
     }
 
     override fun onDestroy() {

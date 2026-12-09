@@ -17,7 +17,6 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.KeyboardArrowRight
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Warning
@@ -61,7 +60,6 @@ fun StarterScreen(
     clients: List<ClientData>,
     clientInfo: Map<String, ClientDisplayInfo>,
     onClientClick: (ClientData) -> Unit,
-    onClientLauncherClick: (ClientData) -> Unit,
     areNotificationsEnabled: Boolean,
     onNotificationsDisabledClick: () -> Unit,
     isRefreshing: Boolean,
@@ -112,7 +110,6 @@ fun StarterScreen(
                             client = client,
                             info = clientInfo[client.packageId],
                             onClick = { onClientClick(client) },
-                            onLauncherClick = { onClientLauncherClick(client) },
                         )
                     }
                 }
@@ -188,7 +185,7 @@ private fun NotificationsDisabledBanner(onEnableClick: () -> Unit) {
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun ClientCard(client: ClientData, info: ClientDisplayInfo?, onClick: () -> Unit, onLauncherClick: () -> Unit) {
+private fun ClientCard(client: ClientData, info: ClientDisplayInfo?, onClick: () -> Unit) {
     ElevatedCard(onClick = onClick, modifier = Modifier.fillMaxWidth()) {
         Row(
             verticalAlignment = Alignment.CenterVertically,
@@ -222,13 +219,6 @@ private fun ClientCard(client: ClientData, info: ClientDisplayInfo?, onClick: ()
                     text = pluralStringResource(R.plurals.client_log_count, count, count),
                     style = MaterialTheme.typography.labelMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-            }
-            IconButton(onClick = onLauncherClick) {
-                Icon(
-                    Icons.AutoMirrored.Filled.Send,
-                    contentDescription = stringResource(R.string.client_card_open_launcher, info?.label ?: client.packageId),
-                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
             }
             Icon(

@@ -1432,7 +1432,7 @@ Added 2026-11-19 for the features on `presenter-release-4.11.0` (issues #137, #1
 - E2E: yes.
 
 **LAUNCH-01 — Launcher page**
-- The log list overflow has "Launcher" (above "Settings"). The page "Launcher" has a back arrow, the fields
+- The log list top bar has a visible Launcher action (Play icon, beside Refresh) that opens the "Launcher" page; client-list cards have no launcher button. The page has a back arrow, the fields
   "Deeplink", "Extra key", "Extra value (JSON object)", a "Launch" button (disabled until the input is valid) and,
   with nothing saved, "Launches you make are saved here.". The deeplink field suggests the client's declared
   deeplinks.
