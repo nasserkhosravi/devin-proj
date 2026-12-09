@@ -144,7 +144,10 @@ class LogActivity : BaseActivity() {
             composable(ROUTE_LAUNCHER) {
                 // Scoped to this back-stack entry: a fresh page (and manifest scan) each time it is opened.
                 val launcherViewModel: LauncherViewModel = viewModel(factory = vmFactory)
-                LauncherScreen(viewModel = launcherViewModel, onBack = { navController.popBackStack() })
+                LauncherScreen(
+                    viewModel = launcherViewModel,
+                    onBack = { if (!navController.popBackStack()) finish() },
+                )
             }
             logDetailDestination(navController, calendar, startRoute = ROUTE_LOGS, appPackage = viewModel.getSelectedClientId())
             dialog(ROUTE_EXPORT) {
