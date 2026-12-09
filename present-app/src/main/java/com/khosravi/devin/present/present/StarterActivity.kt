@@ -238,12 +238,12 @@ class StarterActivity : BaseActivity() {
         }
     }
 
-    private fun onSelectClient(clientData: ClientData, source: ClientOpenSource) {
+    private fun onSelectClient(clientData: ClientData, source: ClientOpenSource, openLauncher: Boolean = false) {
         if (isBlockedByForceUpdate()) return
         viewModel.setSelectedClientId(clientData)
         clientLoginInteractor.onClientSelect(this, clientData) {
             if (it) Analytics.clientOpened(source, isPasswordProtected = clientData.getLogPassword() != null)
-            isRouteSuccessful(it)
+            isRouteSuccessful(it, openLauncher)
         }
     }
 
@@ -326,18 +326,20 @@ class StarterActivity : BaseActivity() {
         }
     }
 
-    private fun isRouteSuccessful(canRoute: Boolean) {
+    private fun isRouteSuccessful(canRoute: Boolean, openLauncher: Boolean = false) {
         // The check may finish while the password sheet is open.
         if (isBlockedByForceUpdate()) return
         if (canRoute) {
-            openNextActivity(this)
+            openNextActivity(this, openLauncher)
         } else {
             clientLoginInteractor.showManyTryPasswordToast(this)
         }
     }
 
-    private fun openNextActivity(activity: AppCompatActivity) {
-        activity.startActivity(Intent(activity, LogActivity::class.java))
+    private fun openNextActivity(activity: AppCompatActivity, openLauncher: Boolean = false) {
+        activity.startActivity(Intent(activity, LogActivity::class.java).apply {
+            if (openLauncher) putExtra(LogActivity.EXTRA_START_DESTINATION, LogActivity.ROUTE_LAUNCHER)
+        })
     }
 
     override fun onDestroy() {
