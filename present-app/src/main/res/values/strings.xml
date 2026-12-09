@@ -82,6 +82,7 @@
     <string name="menu_http_share_as_curl">Share CURL command</string>
     <string name="menu_http_share_har_as_json">Share HAR (whole log) as json</string>
     <string name="menu_http_save_har_as_json">Save HAR as json</string>
+    <string name="menu_http_save_response_content">Save response as file</string>
     <string name="menu_http_copy_har">Copy HAR (whole log)</string>
     <string name="msg_response_null">Response is null</string>
     <string name="hint_search_in_body">Search in body</string>

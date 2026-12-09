@@ -50,6 +50,7 @@ enum class HttpDetailAction(@StringRes val title: Int, @DrawableRes val icon: In
     CopyResponseContent(R.string.menu_http_copy_response_content, R.drawable.baseline_content_copy_24),
     CopyRequestContent(R.string.menu_http_copy_request_content, R.drawable.baseline_content_copy_24),
     SaveHarJson(R.string.menu_http_save_har_as_json, R.drawable.baseline_save_24),
+    SaveResponseContent(R.string.menu_http_save_response_content, R.drawable.baseline_save_24),
 }
 
 private enum class HttpDetailTab(@StringRes val title: Int) {
