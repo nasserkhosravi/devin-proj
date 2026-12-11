@@ -109,6 +109,7 @@
     <string name="menu_action_edit">Edit</string>
     <string name="menu_launcher">Launcher</string>
     <string name="launcher_title">Launcher</string>
+
     <string name="launcher_deeplink">Deeplink</string>
     <string name="launcher_extra_key">Extra key</string>
     <string name="launcher_extra_value">Extra value (JSON object)</string>
