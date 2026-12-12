@@ -14,10 +14,10 @@ import com.khosravi.devin.present.data.http.HttpLogOperationStatus
 import com.khosravi.devin.present.data.http.UrlQuery
 import com.khosravi.devin.present.data.model.GetLogsQueryModel
 import com.khosravi.devin.present.data.model.PageInfo
-import com.khosravi.devin.present.getInt
-import com.khosravi.devin.present.getString
-import com.khosravi.devin.present.optString
-import com.khosravi.devin.present.present.http.GsonConverter
+import com.khosravi.devin.present.core.json.getInt
+import com.khosravi.devin.present.core.json.getString
+import com.khosravi.devin.present.core.json.optString
+import com.khosravi.devin.present.core.json.GsonConverter
 import com.khosravi.devin.read.DevinUriHelper
 import com.khosravi.devin.read.DevinImageFlagsApi
 import com.khosravi.devin.read.DevinLogFlagsApi

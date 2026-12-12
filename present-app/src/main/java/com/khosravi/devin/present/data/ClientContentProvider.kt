@@ -3,7 +3,7 @@ package com.khosravi.devin.present.data
 import android.content.Context
 import android.database.Cursor
 import com.khosravi.devin.present.client.ClientData
-import com.khosravi.devin.present.toSafeJSONObject
+import com.khosravi.devin.present.core.ext.toSafeJSONObject
 import com.khosravi.devin.read.DevinUriHelper
 
 object ClientContentProvider {

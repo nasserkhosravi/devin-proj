@@ -7,7 +7,7 @@ import com.google.gson.JsonParser
 import com.khosravi.devin.present.date.CalendarProxy
 import com.khosravi.devin.present.date.CalendarType
 import com.khosravi.devin.present.date.DatePresent
-import com.khosravi.devin.present.present.http.GsonConverter
+import com.khosravi.devin.present.core.json.GsonConverter
 import com.khosravi.devin.read.DevinImageFlagsApi
 import com.khosravi.devin.read.DevinLogFlagsApi
 import com.khosravi.devin.read.DevinUriHelper

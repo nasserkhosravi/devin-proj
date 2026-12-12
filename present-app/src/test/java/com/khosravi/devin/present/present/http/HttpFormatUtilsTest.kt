@@ -1,4 +1,4 @@
-package com.khosravi.devin.present.present.http
+package com.khosravi.devin.present.ui.http
 
 import android.content.Context
 import android.text.Spanned
@@ -8,6 +8,7 @@ import com.khosravi.lib.har.HarHeader
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import com.khosravi.devin.present.core.json.HttpFormatUtils as CoreFormatUtils
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 
@@ -19,36 +20,36 @@ class HttpFormatUtilsTest {
 
     @Test
     fun `formatByteCount in SI and binary units`() {
-        assertEquals("999 B", HttpFormatUtils.formatByteCount(999, si = true))
-        assertEquals("1.0 kB", HttpFormatUtils.formatByteCount(1_000, si = true))
-        assertEquals("1.5 MB", HttpFormatUtils.formatByteCount(1_500_000, si = true))
-        assertEquals("1023 B", HttpFormatUtils.formatByteCount(1_023, si = false))
-        assertEquals("1.0 KiB", HttpFormatUtils.formatByteCount(1_024, si = false))
-        assertEquals("2.0 MiB", HttpFormatUtils.formatByteCount(2L * 1024 * 1024, si = false))
+        assertEquals("999 B", CoreFormatUtils.formatByteCount(999, si = true))
+        assertEquals("1.0 kB", CoreFormatUtils.formatByteCount(1_000, si = true))
+        assertEquals("1.5 MB", CoreFormatUtils.formatByteCount(1_500_000, si = true))
+        assertEquals("1023 B", CoreFormatUtils.formatByteCount(1_023, si = false))
+        assertEquals("1.0 KiB", CoreFormatUtils.formatByteCount(1_024, si = false))
+        assertEquals("2.0 MiB", CoreFormatUtils.formatByteCount(2L * 1024 * 1024, si = false))
     }
 
     @Test
     fun `formatJson pretty prints valid json and keeps invalid input`() {
-        assertEquals("{\n  \"a\": 1\n}", HttpFormatUtils.formatJson("""{"a":1}"""))
-        assertEquals("{not json", HttpFormatUtils.formatJson("{not json"))
+        assertEquals("{\n  \"a\": 1\n}", CoreFormatUtils.formatJson("""{"a":1}"""))
+        assertEquals("{not json", CoreFormatUtils.formatJson("{not json"))
     }
 
     @Test
     fun `formatXml indents valid xml and keeps invalid input`() {
-        val formatted = HttpFormatUtils.formatXml("<a><b>1</b></a>")
+        val formatted = CoreFormatUtils.formatXml("<a><b>1</b></a>")
         assertTrue(formatted, formatted.contains("\n  <b>1</b>"))
-        assertEquals("<a><b>", HttpFormatUtils.formatXml("<a><b>"))
+        assertEquals("<a><b>", CoreFormatUtils.formatXml("<a><b>"))
     }
 
     @Test
     fun `formatUrlEncodedForm decodes each pair on its own line`() {
-        assertEquals("q: hello world\nempty: \nflag: ", HttpFormatUtils.formatUrlEncodedForm("q=hello+world&empty=&flag"))
-        assertEquals("  ", HttpFormatUtils.formatUrlEncodedForm("  "))
+        assertEquals("q: hello world\nempty: \nflag: ", CoreFormatUtils.formatUrlEncodedForm("q=hello+world&empty=&flag"))
+        assertEquals("  ", CoreFormatUtils.formatUrlEncodedForm("  "))
     }
 
     @Test
     fun `formatUrlEncodedForm keeps input with broken escapes`() {
-        assertEquals("a=%zz", HttpFormatUtils.formatUrlEncodedForm("a=%zz"))
+        assertEquals("a=%zz", CoreFormatUtils.formatUrlEncodedForm("a=%zz"))
     }
 
     @Test

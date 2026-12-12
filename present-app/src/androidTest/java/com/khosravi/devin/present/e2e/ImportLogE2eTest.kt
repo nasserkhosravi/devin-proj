@@ -2,7 +2,7 @@ package com.khosravi.devin.present.e2e
 
 import android.net.Uri
 import androidx.test.ext.junit.runners.AndroidJUnit4
-import com.khosravi.devin.present.present.ImportLogActivity
+import com.khosravi.devin.present.ui.ImportLogActivity
 import org.junit.Test
 import org.junit.runner.RunWith
 import java.io.File

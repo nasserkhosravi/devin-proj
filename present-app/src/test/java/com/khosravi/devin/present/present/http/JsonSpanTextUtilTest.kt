@@ -1,4 +1,4 @@
-package com.khosravi.devin.present.present.http
+package com.khosravi.devin.present.ui.http
 
 import android.text.Spanned
 import android.text.style.ForegroundColorSpan

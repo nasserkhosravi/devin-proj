@@ -24,7 +24,7 @@ import com.khosravi.devin.present.client.getLogNotificationConfig
 import com.khosravi.devin.present.data.ClientContentProvider
 import com.khosravi.devin.present.data.ContentProviderLogsDao
 import com.khosravi.devin.present.data.LogData
-import com.khosravi.devin.present.present.StarterActivity
+import com.khosravi.devin.present.ui.StarterActivity
 import com.khosravi.devin.read.DevinUriHelper
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers

@@ -1,6 +1,6 @@
 package com.khosravi.devin.present.date
 
-import com.khosravi.devin.present.withPadding
+import com.khosravi.devin.present.core.ext.withPadding
 
 data class TimePresent(
     val timestamp: Long,

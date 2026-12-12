@@ -1,7 +1,7 @@
 package com.khosravi.devin.present.e2e
 
 import androidx.test.ext.junit.runners.AndroidJUnit4
-import com.khosravi.devin.present.present.StarterActivity
+import com.khosravi.devin.present.ui.StarterActivity
 import org.junit.Test
 import org.junit.runner.RunWith
 

@@ -9,9 +9,9 @@ import com.khosravi.devin.present.data.CacheRepository
 import com.khosravi.devin.present.data.FilterRepository
 import com.khosravi.devin.present.data.FilterUsageRepository
 import com.khosravi.devin.present.date.CalendarProxy
-import com.khosravi.devin.present.present.ExportViewModel
-import com.khosravi.devin.present.present.http.HttpDetailViewModel
-import com.khosravi.devin.present.present.ReaderViewModel
+import com.khosravi.devin.present.ui.ExportViewModel
+import com.khosravi.devin.present.ui.http.HttpDetailViewModel
+import com.khosravi.devin.present.ui.ReaderViewModel
 import com.khosravi.devin.present.launcher.DeeplinkScanner
 import com.khosravi.devin.present.launcher.HomeScreenShortcuts
 import com.khosravi.devin.present.launcher.LaunchRepository

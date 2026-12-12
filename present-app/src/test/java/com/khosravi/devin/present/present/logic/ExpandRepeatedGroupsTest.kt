@@ -1,4 +1,4 @@
-package com.khosravi.devin.present.present.logic
+package com.khosravi.devin.present.ui.logic
 
 import com.khosravi.devin.present.date.TimePresent
 import com.khosravi.devin.present.log.RepeatedTextLogChildItemData

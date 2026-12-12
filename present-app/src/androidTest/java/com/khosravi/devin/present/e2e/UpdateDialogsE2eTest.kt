@@ -3,7 +3,7 @@ package com.khosravi.devin.present.e2e
 import android.content.Intent
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import com.khosravi.devin.present.BuildConfig
-import com.khosravi.devin.present.present.LogActivity
+import com.khosravi.devin.present.ui.LogActivity
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test

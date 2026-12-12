@@ -2,6 +2,21 @@ package com.khosravi.devin.present
 
 import com.google.gson.JsonNull
 import com.google.gson.JsonObject
+import com.khosravi.devin.present.core.ext.copyFileToOutputStream
+import com.khosravi.devin.present.core.ext.createJsonFileNameForExport
+import com.khosravi.devin.present.core.ext.createZipFileNameForExport
+import com.khosravi.devin.present.core.ext.formatFileSize
+import com.khosravi.devin.present.core.ext.itsNotEmpty
+import com.khosravi.devin.present.core.ext.readTextAndClose
+import com.khosravi.devin.present.core.ext.toSafeJSONObject
+import com.khosravi.devin.present.core.ext.withPadding
+import com.khosravi.devin.present.core.ext.writeTextAndClose
+import com.khosravi.devin.present.core.ext.zipFiles
+import com.khosravi.devin.present.core.json.getInt
+import com.khosravi.devin.present.core.json.opt
+import com.khosravi.devin.present.core.json.optInt
+import com.khosravi.devin.present.core.json.optString
+import com.khosravi.devin.present.core.json.getString
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
@@ -12,7 +27,7 @@ import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.util.zip.ZipFile
 
-/** Pure-JVM helpers in Ext.kt and AppExt.kt. */
+/** Pure-JVM helpers in core/ext and core/json. */
 class ExtTest {
 
     @get:Rule
@@ -77,15 +92,6 @@ class ExtTest {
         assertNull(json.optString("n"))
         assertNull(json.opt("missing"))
         assertEquals(JsonNull.INSTANCE, json.opt("n"))
-    }
-
-    @Test
-    fun `humanReadableByteCountSI formats with SI units`() {
-        assertEquals("0 B", humanReadableByteCountSI(0))
-        assertEquals("999 B", humanReadableByteCountSI(999))
-        assertEquals(String.format("%.1f %cB", 1.0, 'k'), humanReadableByteCountSI(1000))
-        assertEquals(String.format("%.1f %cB", 1.5, 'M'), humanReadableByteCountSI(1_500_000))
-        assertEquals("-999 B", humanReadableByteCountSI(-999))
     }
 
     @Test

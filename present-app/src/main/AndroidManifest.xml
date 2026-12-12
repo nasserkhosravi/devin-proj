@@ -31,7 +31,7 @@
         android:usesCleartextTraffic="true"
         tools:targetApi="31">
         <activity
-            android:name="com.khosravi.devin.present.present.StarterActivity"
+            android:name="com.khosravi.devin.present.ui.StarterActivity"
             android:exported="true">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
@@ -53,19 +53,19 @@
         </activity>
 
         <activity
-            android:name=".present.LogActivity"
+            android:name=".ui.LogActivity"
             android:exported="false" />
 
         <activity
-            android:name=".present.ImportLogActivity"
+            android:name=".ui.ImportLogActivity"
             android:exported="false" />
 
         <activity
-            android:name=".present.http.HttpLogDetailActivity"
+            android:name=".ui.http.HttpLogDetailActivity"
             android:exported="false" />
 
         <activity
-            android:name=".present.settings.SettingsActivity"
+            android:name=".ui.settings.SettingsActivity"
             android:exported="false" />
 
         <provider

@@ -2,7 +2,7 @@ package com.khosravi.devin.present.data
 
 import android.annotation.SuppressLint
 import android.content.Context
-import com.khosravi.devin.present.itsNotEmpty
+import com.khosravi.devin.present.core.ext.itsNotEmpty
 import com.khosravi.devin.present.filter.CustomFilterCriteria
 import com.khosravi.devin.present.filter.CustomFilterItem
 import com.khosravi.devin.present.filter.FilterItem

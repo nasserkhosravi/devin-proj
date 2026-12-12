@@ -4,7 +4,7 @@ import android.view.accessibility.AccessibilityNodeInfo
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import com.khosravi.devin.present.e2e.Ui.selfOrAncestor
 import com.khosravi.devin.present.e2e.Ui.textValue
-import com.khosravi.devin.present.present.settings.SettingsActivity
+import com.khosravi.devin.present.ui.settings.SettingsActivity
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue

@@ -1,4 +1,4 @@
-package com.khosravi.devin.present.present.logic
+package com.khosravi.devin.present.ui.logic
 
 import com.khosravi.devin.present.data.LogId
 import com.khosravi.devin.present.data.http.HttpLogData

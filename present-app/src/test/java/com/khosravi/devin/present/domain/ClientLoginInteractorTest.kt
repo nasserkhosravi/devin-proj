@@ -27,7 +27,9 @@ class ClientLoginInteractorTest {
     @Before
     fun setUp() {
         appPref = AppPref(ApplicationProvider.getApplicationContext<Context>())
-        interactor = ClientLoginInteractor(appPref)
+        interactor = ClientLoginInteractor(appPref) {
+            throw IllegalStateException("The login dialog path is not covered here")
+        }
     }
 
     private fun client(password: String?) = ClientData(

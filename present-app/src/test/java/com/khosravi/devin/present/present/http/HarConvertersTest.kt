@@ -1,6 +1,7 @@
-package com.khosravi.devin.present.present.http
+package com.khosravi.devin.present.ui.http
 
 import com.google.gson.JsonObject
+import com.khosravi.devin.present.core.json.GsonConverter
 import com.khosravi.lib.har.HarContent
 import com.khosravi.lib.har.HarPostData
 import org.junit.Assert.assertEquals

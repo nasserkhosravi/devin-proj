@@ -4,19 +4,19 @@ import android.app.Application
 import android.content.Context
 import dagger.BindsInstance
 import dagger.Component
-import com.khosravi.devin.present.present.LogActivity
+import com.khosravi.devin.present.ui.LogActivity
 import com.khosravi.devin.present.PresentApplication
 import com.khosravi.devin.present.arch.BaseActivity
-import com.khosravi.devin.present.present.http.HttpLogDetailActivity
-import com.khosravi.devin.present.present.ImportLogActivity
-import com.khosravi.devin.present.present.StarterActivity
-import com.khosravi.devin.present.present.settings.SettingsActivity
+import com.khosravi.devin.present.ui.http.HttpLogDetailActivity
+import com.khosravi.devin.present.ui.ImportLogActivity
+import com.khosravi.devin.present.ui.StarterActivity
+import com.khosravi.devin.present.ui.settings.SettingsActivity
 import com.khosravi.devin.present.retention.RetentionObserver
 import com.khosravi.devin.present.update.UpdateChecker
 import javax.inject.Singleton
 
 
-@Component(modules = [AppModule::class, ViewModelModule::class])
+@Component(modules = [AppModule::class, LoginModule::class, ViewModelModule::class])
 @Singleton
 interface AppComponent {
 

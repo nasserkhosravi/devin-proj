@@ -1,4 +1,4 @@
-package com.khosravi.devin.present.present.logic
+package com.khosravi.devin.present.ui.logic
 
 import com.khosravi.devin.present.date.DatePresent
 import com.khosravi.devin.present.date.DumbDate

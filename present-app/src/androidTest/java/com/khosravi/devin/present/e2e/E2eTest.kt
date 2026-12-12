@@ -5,7 +5,7 @@ import android.content.Context
 import android.content.Intent
 import androidx.test.platform.app.InstrumentationRegistry
 import androidx.test.runner.lifecycle.Stage
-import com.khosravi.devin.present.present.StarterActivity
+import com.khosravi.devin.present.ui.StarterActivity
 import org.junit.After
 import org.junit.Before
 

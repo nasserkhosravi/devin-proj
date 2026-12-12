@@ -1,10 +1,10 @@
 package com.khosravi.devin.present.data.http
 
 import com.google.gson.JsonObject
-import com.khosravi.devin.present.present.http.HttpFormatUtils
+import com.khosravi.devin.present.core.json.HttpFormatUtils
 import com.khosravi.devin.present.date.CalendarProxy
 import com.khosravi.devin.present.date.DateTimePresent
-import com.khosravi.devin.present.present.http.GsonConverter
+import com.khosravi.devin.present.core.json.GsonConverter
 import com.khosravi.lib.har.HarEntry
 import com.khosravi.lib.har.HarHeader
 import com.khosravi.lib.har.HarRequest

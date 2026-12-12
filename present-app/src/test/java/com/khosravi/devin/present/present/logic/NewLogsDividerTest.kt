@@ -1,4 +1,4 @@
-package com.khosravi.devin.present.present.logic
+package com.khosravi.devin.present.ui.logic
 
 import com.khosravi.devin.present.date.DatePresent
 import com.khosravi.devin.present.date.TimePresent
@@ -7,7 +7,7 @@ import com.khosravi.devin.present.log.NewLogsDividerItemData
 import com.khosravi.devin.present.log.ReplicatedTextLogItemData
 import com.khosravi.devin.present.log.SessionStartLogItemData
 import com.khosravi.devin.present.log.TextLogItemData
-import com.khosravi.devin.present.present.groupRepeatedAndExpand
+import com.khosravi.devin.present.ui.groupRepeatedAndExpand
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue

@@ -6,7 +6,7 @@ import com.google.gson.JsonObject
 import com.khosravi.devin.present.data.http.HttpLogOperationStatus
 import com.khosravi.devin.present.data.model.GetLogsQueryModel
 import com.khosravi.devin.present.data.model.PageInfo
-import com.khosravi.devin.present.present.http.GsonConverter
+import com.khosravi.devin.present.core.json.GsonConverter
 import com.khosravi.devin.present.testing.DevinDbFixture
 import com.khosravi.devin.present.testing.ProviderFixture
 import com.khosravi.devin.present.testing.ProviderFixture.onWorker

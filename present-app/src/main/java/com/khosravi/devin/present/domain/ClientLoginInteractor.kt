@@ -6,14 +6,16 @@ import com.khosravi.devin.present.analytics.Analytics
 import com.khosravi.devin.present.client.ClientData
 import com.khosravi.devin.present.client.getLogPassword
 import com.khosravi.devin.present.data.AppPref
-import com.khosravi.devin.present.present.ClientLoginDialogHost
 import javax.inject.Inject
 
-class ClientLoginInteractor @Inject constructor(private val appPref: AppPref) {
+class ClientLoginInteractor @Inject constructor(
+    private val appPref: AppPref,
+    private val loginDialogFactory: ClientLoginDialog.Factory,
+) {
 
     fun onClientSelect(activity: AppCompatActivity, clientData: ClientData, onNext: (Boolean) -> Unit) {
         handleOpeningNextActivityRequest(clientData, { password ->
-            ClientLoginDialogHost(activity).show(
+            loginDialogFactory.create(activity).show(
                 correctPassword = password,
                 onCorrectPassword = { enteredPassword ->
                     Analytics.clientPasswordResult(isCorrect = true)
