@@ -80,10 +80,23 @@ class SessionRequestActivity : BaseActivity() {
             record = current
             waitingForConsent = true
         } else {
-            val taken = controller.takeForConsent(
-                requestId = intent?.getStringExtra(SessionContract.KEY_REQUEST_ID),
-                sessionId = intent?.getStringExtra(SessionContract.EXTRA_SESSION_ID),
-            )
+            val clientId = intent?.getStringExtra(SessionContract.EXTRA_CLIENT_ID)
+            val taken = if (clientId != null) {
+                // Devin's "Record session" notification: the session is created here, for the app picked in Devin.
+                val created = controller.startFromDevin(clientId)
+                if (created == null) {
+                    // Another session is active: Devin allows one at a time.
+                    Toast.makeText(this, R.string.session_already_active, Toast.LENGTH_LONG).show()
+                    finish()
+                    return
+                }
+                controller.takeForConsent(requestId = null, sessionId = created.sessionId)
+            } else {
+                controller.takeForConsent(
+                    requestId = intent?.getStringExtra(SessionContract.KEY_REQUEST_ID),
+                    sessionId = intent?.getStringExtra(SessionContract.EXTRA_SESSION_ID),
+                )
+            }
             if (taken == null) {
                 // Nothing is left to ask consent for: the request expired, was already used, or is unknown.
                 Toast.makeText(this, R.string.session_request_unavailable, Toast.LENGTH_LONG).show()

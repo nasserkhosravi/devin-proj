@@ -14,13 +14,17 @@ import com.khosravi.devin.present.session.SessionContract.ACTION_STOP
 import com.khosravi.devin.present.session.SessionContract.EXTRA_SESSION_ID
 
 /**
- * Devin's two session notifications:
+ * Devin's session notifications:
  *
  * - the **Record session** notification, the entry point for a tester who starts from Devin
- *   instead of shaking the client app;
+ *   instead of shaking the client app. A quiet reminder;
  * - the **recording** notification, which the foreground service shows while it records. It
  *   carries a timer that Android updates by itself, and the Stop action, so the tester can
- *   stop without opening Devin.
+ *   stop without opening Devin. It is the most important one, so Android shows it on its own,
+ *   at the top of the notification shade, and never folded into a group. On Android 16, a
+ *   notification of low importance is folded into the app's silent group, where its actions
+ *   cannot be reached without opening the group first;
+ * - the **View report** notification, once the report of a session is ready.
  */
 class SessionNotifications(private val context: Context) {
 
@@ -28,7 +32,7 @@ class SessionNotifications(private val context: Context) {
 
     /** The notification the recording service shows first, before it asks Android for the screen. */
     fun buildRecording(record: SessionRecord): android.app.Notification {
-        ensureChannel(RECORDING_CHANNEL_ID, R.string.session_recording_channel)
+        ensureChannel(RECORDING_CHANNEL_ID, R.string.session_recording_channel, NotificationManager.IMPORTANCE_HIGH)
         val label = appLabel(record.clientPackage)
         val stop = PendingIntent.getBroadcast(
             context,
@@ -64,7 +68,7 @@ class SessionNotifications(private val context: Context) {
 
     /** "Record session" for [clientPackage]: tapping it opens Devin's consent screen. */
     fun showStart(clientPackage: String) {
-        ensureChannel(START_CHANNEL_ID, R.string.session_start_channel)
+        ensureChannel(START_CHANNEL_ID, R.string.session_start_channel, NotificationManager.IMPORTANCE_LOW)
         val intent = Intent(context, SessionRequestActivity::class.java)
             .putExtra(SessionContract.EXTRA_CLIENT_ID, clientPackage)
             .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
@@ -101,7 +105,7 @@ class SessionNotifications(private val context: Context) {
 
     /** "View report": the report of [record] is ready. Tapping it opens the session in Devin. */
     fun showReport(record: SessionRecord, summary: SessionReportSummary) {
-        ensureChannel(REPORT_CHANNEL_ID, R.string.session_report_channel)
+        ensureChannel(REPORT_CHANNEL_ID, R.string.session_report_channel, NotificationManager.IMPORTANCE_DEFAULT)
         val open = PendingIntent.getActivity(
             context,
             REQUEST_OPEN_REPORT,
@@ -136,10 +140,10 @@ class SessionNotifications(private val context: Context) {
         return notificationManager.areNotificationsEnabled()
     }
 
-    private fun ensureChannel(channelId: String, nameRes: Int) {
+    private fun ensureChannel(channelId: String, nameRes: Int, importance: Int) {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
         context.getSystemService(NotificationManager::class.java).createNotificationChannel(
-            NotificationChannel(channelId, context.getString(nameRes), NotificationManager.IMPORTANCE_LOW)
+            NotificationChannel(channelId, context.getString(nameRes), importance)
         )
     }
 

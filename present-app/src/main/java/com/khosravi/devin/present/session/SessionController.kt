@@ -35,26 +35,52 @@ internal data class SessionRequest(
     val sdkVersion: String,
 ) {
     companion object {
-        /** Reads every field with its exact type. A missing field or a wrong type is a rejected request. */
+        /**
+         * Reads every field with its exact type. A missing field or a wrong type makes the
+         * request invalid.
+         */
         fun parse(extras: Bundle?): SessionRequest {
             if (extras == null) throw IllegalArgumentException("The request is empty")
-            try {
-                return SessionRequest(
-                    protocolVersion = extras.getInt(KEY_PROTOCOL_VERSION),
-                    requestId = extras.getString(KEY_REQUEST_ID).orEmpty(),
-                    hostRunId = extras.getString(KEY_HOST_RUN_ID).orEmpty(),
-                    createdAtUtcMs = extras.getLong(KEY_CREATED_AT_UTC_MS),
-                    createdAtElapsedMs = extras.getLong(KEY_CREATED_AT_ELAPSED_MS),
-                    hostPackage = extras.getString(KEY_HOST_PACKAGE).orEmpty(),
-                    hostVersionCode = extras.getLong(KEY_HOST_VERSION_CODE),
-                    hostVersionName = extras.getString(KEY_HOST_VERSION_NAME).orEmpty(),
-                    hostBuildLabel = extras.getString(KEY_HOST_BUILD_LABEL).orEmpty(),
-                    sdkVersion = extras.getString(KEY_SDK_VERSION).orEmpty(),
-                )
-            } catch (exception: ClassCastException) {
-                throw IllegalArgumentException("A request field has the wrong type", exception)
+            val reader = RequestFields(extras)
+            val request = SessionRequest(
+                protocolVersion = reader.int(KEY_PROTOCOL_VERSION),
+                requestId = reader.string(KEY_REQUEST_ID),
+                hostRunId = reader.string(KEY_HOST_RUN_ID),
+                createdAtUtcMs = reader.long(KEY_CREATED_AT_UTC_MS),
+                createdAtElapsedMs = reader.long(KEY_CREATED_AT_ELAPSED_MS),
+                hostPackage = reader.string(KEY_HOST_PACKAGE),
+                hostVersionCode = reader.long(KEY_HOST_VERSION_CODE),
+                hostVersionName = reader.string(KEY_HOST_VERSION_NAME),
+                hostBuildLabel = reader.string(KEY_HOST_BUILD_LABEL),
+                sdkVersion = reader.string(KEY_SDK_VERSION),
+            )
+            val unreadable = reader.unreadable
+            if (unreadable.isNotEmpty()) {
+                throw IllegalArgumentException("These fields are missing or have the wrong type: ${unreadable.joinToString()}")
             }
+            return request
         }
+    }
+}
+
+/**
+ * Android's typed getters answer the given default both for a key that is absent and for a key
+ * whose value has another type, so each default is a value that no request holds. A field read
+ * as that default is collected in [unreadable].
+ */
+private class RequestFields(private val extras: Bundle) {
+    val unreadable = ArrayList<String>()
+
+    fun int(key: String): Int = extras.getInt(key, UNSET_INT).also { if (it == UNSET_INT) unreadable += key }
+
+    fun long(key: String): Long = extras.getLong(key, UNSET_LONG).also { if (it == UNSET_LONG) unreadable += key }
+
+    fun string(key: String): String = extras.getString(key, UNSET_STRING).orEmpty().also { if (it == UNSET_STRING) unreadable += key }
+
+    private companion object {
+        const val UNSET_INT = Int.MIN_VALUE
+        const val UNSET_LONG = Long.MIN_VALUE
+        const val UNSET_STRING = "\u0000unset"
     }
 }
 
@@ -99,6 +125,9 @@ class SessionController private constructor(private val app: Application) {
 
     private val notifyRunnable = Runnable {
         synchronized(lock) { listeners.toList() }.forEach { it.onSessionsChanged() }
+        // Devin's "Record session" notification gives way to an active session and returns afterwards,
+        // so that the recording notification, with its Stop action, is the one the tester sees.
+        updateStartNotification()
     }
 
     interface Listener {
@@ -114,17 +143,19 @@ class SessionController private constructor(private val app: Application) {
 
     /** `startSession`: a client app asks for a session. */
     fun startFromRequest(extras: Bundle?, callingUid: Int): Bundle {
+        // The caller is approved before its request is read, so an unknown app learns nothing
+        // about its request but that the app is not approved.
+        val caller = callerResolver.resolve(callingUid, registeredClients())
+            ?: return SessionContract.response(SessionContract.STATUS_UNAUTHORIZED, "Caller is not an approved client")
         val request = try {
             SessionRequest.parse(extras)
         } catch (exception: IllegalArgumentException) {
             return SessionContract.response(SessionContract.STATUS_INVALID_REQUEST, exception.message)
         }
-        if (request.protocolVersion != SessionContract.PROTOCOL_VERSION) return outdated()
         if (request.requestId.isBlank()) {
             return SessionContract.response(SessionContract.STATUS_INVALID_REQUEST, "request_id is missing")
         }
-        val caller = callerResolver.resolve(callingUid, registeredClients())
-            ?: return SessionContract.response(SessionContract.STATUS_UNAUTHORIZED, "Caller is not an approved client")
+        if (request.protocolVersion != SessionContract.PROTOCOL_VERSION) return outdated()
         return synchronized(lock) {
             expireStaleRequests()
             activeSession()?.let { active ->
@@ -165,11 +196,11 @@ class SessionController private constructor(private val app: Application) {
 
     /** `getSessionState`: the client app asks where its request went. */
     fun stateOfRequest(extras: Bundle?, callingUid: Int): Bundle {
+        val caller = callerResolver.resolve(callingUid, registeredClients())
+            ?: return SessionContract.response(SessionContract.STATUS_UNAUTHORIZED, "Caller is not an approved client")
         val (protocolVersion, requestId) = readReference(extras)
             ?: return SessionContract.response(SessionContract.STATUS_INVALID_REQUEST, "protocol_version and request_id are needed")
         if (protocolVersion != SessionContract.PROTOCOL_VERSION) return outdated()
-        val caller = callerResolver.resolve(callingUid, registeredClients())
-            ?: return SessionContract.response(SessionContract.STATUS_UNAUTHORIZED, "Caller is not an approved client")
         return synchronized(lock) {
             expireStaleRequests()
             // Another app's request gets the same answer as an unknown one.
@@ -181,11 +212,11 @@ class SessionController private constructor(private val app: Application) {
 
     /** `cancelSession`: the client app gives its request back. Asking twice is not an error. */
     fun cancelRequest(extras: Bundle?, callingUid: Int): Bundle {
+        val caller = callerResolver.resolve(callingUid, registeredClients())
+            ?: return SessionContract.response(SessionContract.STATUS_UNAUTHORIZED, "Caller is not an approved client")
         val (protocolVersion, requestId) = readReference(extras)
             ?: return SessionContract.response(SessionContract.STATUS_INVALID_REQUEST, "protocol_version and request_id are needed")
         if (protocolVersion != SessionContract.PROTOCOL_VERSION) return outdated()
-        val caller = callerResolver.resolve(callingUid, registeredClients())
-            ?: return SessionContract.response(SessionContract.STATUS_UNAUTHORIZED, "Caller is not an approved client")
         return synchronized(lock) {
             expireStaleRequests()
             val record = sessions().firstOrNull { it.requestId == requestId && it.clientPackage == caller }
@@ -195,13 +226,12 @@ class SessionController private constructor(private val app: Application) {
         }
     }
 
+    /** The `protocol_version` and `request_id` of a call, or `null` when either cannot be read. */
     private fun readReference(extras: Bundle?): Pair<Int, String>? {
-        if (extras == null || !extras.containsKey(KEY_PROTOCOL_VERSION) || !extras.containsKey(KEY_REQUEST_ID)) return null
-        return try {
-            extras.getInt(KEY_PROTOCOL_VERSION) to extras.getString(KEY_REQUEST_ID).orEmpty()
-        } catch (exception: ClassCastException) {
-            null
-        }
+        if (extras == null) return null
+        val fields = RequestFields(extras)
+        val reference = fields.int(KEY_PROTOCOL_VERSION) to fields.string(KEY_REQUEST_ID)
+        return if (fields.unreadable.isNotEmpty()) null else reference
     }
 
     private fun outdated() = Bundle().apply {
@@ -376,6 +406,8 @@ class SessionController private constructor(private val app: Application) {
                 store.save(recorded.copy(state = SessionState.CANCELLED, stopReason = StopReason.PROCESS_DEATH, detail = PROCESS_DEATH_DETAIL))
             }
         }
+        // Devin is starting: bring back the "Record session" notification the tester asked for.
+        notifyChanged()
     }
 
     /** Ends requests that were never answered, so they do not block the next session. */

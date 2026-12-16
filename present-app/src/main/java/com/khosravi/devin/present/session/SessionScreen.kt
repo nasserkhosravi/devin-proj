@@ -502,7 +502,7 @@ private fun ReportSection(record: SessionRecord, report: SessionReportSummary, t
         if (report.requestsCrossingAnEdge > 0) Summary(stringResource(R.string.session_report_crossing_requests, report.requestsCrossingAnEdge))
         report.requests.take(REVIEW_LINE_LIMIT).forEach { request ->
             Text(
-                text = "${offsetText(request.offsetStartMs)}  ${request.method}  ${request.url}  ${request.outcome}",
+                text = "${offsetText(request.offsetStartMs)}  ${request.method}  ${request.url}  ${requestOutcomeText(request.outcome)}",
                 style = MaterialTheme.typography.bodySmall,
             )
         }
@@ -523,6 +523,14 @@ private fun ReportSection(record: SessionRecord, report: SessionReportSummary, t
 private fun offsetText(offsetMs: Long): String {
     val sign = if (offsetMs < 0) "-" else "+"
     return "$sign${"%.1f".format(kotlin.math.abs(offsetMs) / 1_000.0)} s"
+}
+
+/** The outcome of a request in words: a finished one shows its status code, the others their state. */
+@Composable
+private fun requestOutcomeText(outcome: String): String = when (outcome) {
+    "pending" -> stringResource(R.string.session_report_pending)
+    "network_error" -> stringResource(R.string.session_report_network_error)
+    else -> outcome
 }
 
 private const val REVIEW_LINE_LIMIT = 40

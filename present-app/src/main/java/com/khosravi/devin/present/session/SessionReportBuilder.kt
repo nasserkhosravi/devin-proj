@@ -36,7 +36,9 @@ import java.util.zip.ZipOutputStream
  * Events are selected by the time Devin received the row (`_date`), because a line carries no
  * other time. A line that arrives within [LATE_GRACE_MS] after the last frame is kept and marked
  * as late: it may have happened before the recording stopped. Requests are selected by their own
- * start and end times, which the network writer stores with each request.
+ * start and end times, which the network writer stores with each request. The stored duration of a
+ * response ends when its headers arrived, so a response whose body arrived later ends, for the
+ * report, when Devin received its row.
  *
  * Only rows of the session's client are read. The report counts how many rows other clients wrote
  * in the same time, and holds none of them.
@@ -166,15 +168,27 @@ internal class SessionReportBuilder(
             flags += FLAG_TIME_FROM_ROW_DATE
             row.date
         }
-        val statusType = meta?.optInt(DevinHttpFlagsApi.KEY_STATUS_TYPE) ?: 0
+        val statusType = meta?.optInt(DevinHttpFlagsApi.KEY_STATUS_TYPE) ?: DevinLogFlagsApi.IN_PROGRESS
         val durationMs = entry?.optLong("time", -1L) ?: -1L
+        // The writer's own status decides. A request that failed has no response object, but it ended.
         val state = when {
-            statusType == DevinLogFlagsApi.IN_PROGRESS || entry == null || entry.optJSONObject("response") == null -> STATE_PENDING
+            entry == null || statusType == DevinLogFlagsApi.IN_PROGRESS -> STATE_PENDING
             statusType == DevinLogFlagsApi.ERROR -> STATE_ERROR
             else -> STATE_FINISHED
         }
-        // A pending request has no end; the duration the writer stores for it is a fallback value.
-        val end = if (state != STATE_PENDING && durationMs >= 0) start + durationMs else null
+        // The stored duration ends when the response headers arrived. A body that keeps arriving
+        // after them makes the row arrive much later, and the request really ended near that time.
+        val endAtHeaders = durationMs.takeIf { it >= 0 }?.let { start + it }
+        val end = if (state == STATE_PENDING) {
+            null
+        } else if (endAtHeaders != null && row.date - endAtHeaders <= END_TOLERANCE_MS) {
+            endAtHeaders
+        } else {
+            // It ended without a usable duration: it failed, or its body arrived well after its
+            // headers. The row was last written when it ended, so that time is the estimate.
+            flags += FLAG_END_FROM_ROW_DATE
+            row.date
+        }
 
         val classification: String
         when {
@@ -193,8 +207,9 @@ internal class SessionReportBuilder(
     }
 
     private fun countRowsOfOtherClients(clientId: String, startMs: Long, endMs: Long): Map<String, Int> {
-        val selection = "${LogTable.COLUMN_DATE} >= ? AND ${LogTable.COLUMN_DATE} < ?"
-        val args = arrayOf(startMs.toString(), (endMs + LATE_GRACE_MS).toString())
+        // A raw query of the provider is not limited to the client in its URI, so the client is a condition here.
+        val selection = "${LogTable.COLUMN_CLIENT_ID} = ? AND ${LogTable.COLUMN_DATE} >= ? AND ${LogTable.COLUMN_DATE} < ?"
+        val endOfWindow = (endMs + LATE_GRACE_MS).toString()
         return ClientContentProvider.getClientList(context)
             .map { it.packageId }
             .filter { it != clientId }
@@ -204,7 +219,7 @@ internal class SessionReportBuilder(
                         DevinUriHelper.getLogListUri(other, isRawQuery = true),
                         arrayOf("COUNT(*)"),
                         selection,
-                        args,
+                        arrayOf(other, startMs.toString(), endOfWindow),
                         null,
                     )?.use { cursor -> if (cursor.moveToFirst()) cursor.getInt(0) else 0 }
                 } catch (exception: Exception) {
@@ -215,14 +230,17 @@ internal class SessionReportBuilder(
             .toMap()
     }
 
-    /** Rows of [clientId] only: the provider adds the client to every raw query. */
+    /**
+     * Rows of [clientId] only. The provider takes the selection of a raw query as it is and does not
+     * limit it to the client named in the URI, so the client is the first condition.
+     */
     private fun query(clientId: String, selection: String, args: Array<String>): List<Row> {
         val cursor = try {
             context.contentResolver.query(
                 DevinUriHelper.getLogListUri(clientId, isRawQuery = true),
                 PROJECTION,
-                selection,
-                args,
+                "${LogTable.COLUMN_CLIENT_ID} = ? AND ($selection)",
+                arrayOf(clientId) + args,
                 "${LogTable.COLUMN_DATE} ASC",
             )
         } catch (exception: Exception) {
@@ -313,6 +331,7 @@ internal class SessionReportBuilder(
         if (pendingRequests > 0) gap(GAP_REQUESTS_PENDING, pendingRequests)
         if (crossedStop > 0) gap(GAP_RESPONSE_AFTER_STOP_REDUCED, crossedStop)
         if (requests.any { FLAG_TIME_FROM_ROW_DATE in it.flags }) gap(GAP_REQUEST_TIME_FROM_ROW_DATE)
+        if (requests.any { FLAG_END_FROM_ROW_DATE in it.flags }) gap(GAP_REQUEST_END_FROM_ROW_DATE)
         if (otherRows > 0) gap(GAP_ROWS_OF_OTHER_APPS_NOT_INCLUDED, otherRows)
         if (record.state == SessionState.INCOMPLETE) gap(GAP_SESSION_INCOMPLETE)
         if (!record.hasVideo) gap(GAP_NO_VIDEO)
@@ -351,7 +370,7 @@ internal class SessionReportBuilder(
                 put("accuracy", JSONObject().apply {
                     put("first_and_last_frame", "Estimated from the wall clock and the time at which the encoder delivered each frame.")
                     put("events", "Estimated: the time Devin received the line, which is later than the moment the app logged it.")
-                    put("requests", "Measured by the app that made the request.")
+                    put("requests", "The start and the wait for the response headers are measured by the app that made the request. A response whose body arrived after its headers ends, for this report, when Devin received its row.")
                 })
             })
             put("events", eventsJson)
@@ -417,6 +436,14 @@ internal class SessionReportBuilder(
             if (FLAG_CROSSED_STOP in request.flags) {
                 // The response arrived after the recording stopped, so it is not what the tester saw.
                 entry.put("response", statusOnlyResponse(entry.optJSONObject("response")))
+            } else if (entry.isNull("response")) {
+                // HAR 1.2 requires a response object. Status 0 stands for none.
+                entry.put("response", noResponse(pending = request.state == STATE_PENDING))
+            }
+            request.row.meta?.optString(DevinHttpFlagsApi.KEY_SUMMERY_OF_ERROR)?.takeIf { it.isNotEmpty() }?.let { entry.put("_error", it) }
+            request.endedAtUtcMs?.takeIf { FLAG_END_FROM_ROW_DATE in request.flags }?.let { end ->
+                // HAR has no field for an estimated end, so this is a Devin field on the entry.
+                entry.put("_time_total_estimated_ms", end - request.startedAtUtcMs)
             }
             entry.put(
                 "comment",
@@ -444,6 +471,25 @@ internal class SessionReportBuilder(
                 put("entries", entries)
             })
         }
+    }
+
+    private fun noResponse(pending: Boolean): JSONObject = JSONObject().apply {
+        put("status", 0)
+        put("statusText", "")
+        put("httpVersion", "")
+        put("cookies", JSONArray())
+        put("headers", JSONArray())
+        put("content", JSONObject().apply {
+            put("size", 0)
+            put("mimeType", "")
+        })
+        put("redirectURL", "")
+        put("headersSize", -1)
+        put("bodySize", 0)
+        put(
+            "comment",
+            if (pending) "No response yet when the report was built" else "No response: the request failed. The reason is in _error on the entry",
+        )
     }
 
     private fun statusOnlyResponse(response: JSONObject?): JSONObject = JSONObject().apply {
@@ -518,6 +564,13 @@ internal class SessionReportBuilder(
         /** How far before the first frame a request may have started and still be looked at. */
         private const val REQUEST_LOOKBACK_MS = 60L * 60L * 1_000L
 
+        /**
+         * A finished request normally reaches Devin a few milliseconds after its stored duration
+         * ends. When the row arrives later than this, its body kept arriving after the response
+         * headers and the stored duration does not cover the whole request.
+         */
+        private const val END_TOLERANCE_MS = 500L
+
         private const val VIDEO_FILE = "screen.mp4"
         private const val HAR_FILE = "network.har"
         private const val REPORT_FILE = "report.json"
@@ -536,12 +589,14 @@ internal class SessionReportBuilder(
         private const val FLAG_CROSSED_START = "started_before_first_frame"
         private const val FLAG_CROSSED_STOP = "answered_after_last_frame"
         private const val FLAG_TIME_FROM_ROW_DATE = "time_from_row_date"
+        private const val FLAG_END_FROM_ROW_DATE = "end_from_row_date"
 
         private const val GAP_EVENT_TIME_IS_ARRIVAL = "EVENT_TIME_IS_ARRIVAL"
         private const val GAP_LATE_EVENTS_UNVERIFIED = "LATE_EVENTS_UNVERIFIED"
         private const val GAP_REQUESTS_PENDING = "REQUESTS_PENDING"
         private const val GAP_RESPONSE_AFTER_STOP_REDUCED = "RESPONSE_AFTER_STOP_REDUCED"
         private const val GAP_REQUEST_TIME_FROM_ROW_DATE = "REQUEST_TIME_FROM_ROW_DATE"
+        private const val GAP_REQUEST_END_FROM_ROW_DATE = "REQUEST_END_FROM_ROW_DATE"
         private const val GAP_ROWS_OF_OTHER_APPS_NOT_INCLUDED = "ROWS_OF_OTHER_APPS_NOT_INCLUDED"
         private const val GAP_SESSION_INCOMPLETE = "SESSION_INCOMPLETE"
         private const val GAP_NO_VIDEO = "NO_VIDEO"
@@ -552,6 +607,7 @@ internal class SessionReportBuilder(
             GAP_REQUESTS_PENDING to "These requests had no response when the report was built. Their end is unknown.",
             GAP_RESPONSE_AFTER_STOP_REDUCED to "These requests were answered after the last frame. The HAR keeps only their status and duration.",
             GAP_REQUEST_TIME_FROM_ROW_DATE to "At least one request has no start time of its own in its row, so the time Devin received the row is used instead.",
+            GAP_REQUEST_END_FROM_ROW_DATE to "At least one request has no usable stored duration: it failed, or its body arrived more than half a second after its response headers. The end of such a request is estimated as the time Devin received its last update, which is later than its true end.",
             GAP_ROWS_OF_OTHER_APPS_NOT_INCLUDED to "Other apps wrote this many lines in the same time. None of them is in this report.",
             GAP_SESSION_INCOMPLETE to "The recording did not end the way the tester asked. The video may be shorter than expected.",
             GAP_NO_VIDEO to "This session has no playable video.",

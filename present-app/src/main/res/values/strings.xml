@@ -303,5 +303,6 @@
     <string name="session_report_no_share_target">No app can receive the report. Save a copy instead.</string>
     <string name="session_report_save_failed">The report could not be saved</string>
     <string name="session_report_pending">no response yet</string>
+    <string name="session_report_network_error">network error</string>
 
 </resources>
