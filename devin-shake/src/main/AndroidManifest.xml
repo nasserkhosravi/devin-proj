@@ -1,9 +1,13 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
 
-    <!-- Makes Devin's session provider visible, so the module can verify Devin before calling it. -->
+    <!-- Makes the Devin App visible, so the module can check its signing certificate through the
+         session provider and open its consent screen. The entry names the package, not the
+         provider: every host also has devin-write, and the manifest merger treats all provider
+         entries under <queries> as one element, so two of them with different authorities fail
+         the build. -->
     <queries>
-        <provider android:authorities="com.khosravi.devin.present.session" />
+        <package android:name="com.khosravi.devin.present" />
     </queries>
 
 </manifest>

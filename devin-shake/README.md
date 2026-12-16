@@ -47,12 +47,13 @@ dependency on the module contains none of its code.
 ## Rollback
 
 Remove the dependency. The module merges one entry into the manifest (`<queries>`, which makes
-Devin's session provider visible) and no permission, so nothing else needs to be undone.
+the Devin App visible) and no permission, so nothing else needs to be undone.
 
 ## Compatibility
 
 - The module has no dependency. It does not depend on `devin-write` and works with any version of it.
 - It never initializes or re-initializes the writer, and it adds no interceptor.
+- Its manifest entry is a `<package>` entry under `<queries>`. A `<provider>` entry there would fail the build of any host that also has `devin-write`, because the manifest merger treats all provider entries under `<queries>` as one element.
 - It uses only the Android framework and the Kotlin standard library, so it changes no resolved version of another library.
 - Minimum SDK 24.
 
