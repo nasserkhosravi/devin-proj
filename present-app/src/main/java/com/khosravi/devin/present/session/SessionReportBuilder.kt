@@ -443,7 +443,9 @@ internal class SessionReportBuilder(
             request.row.meta?.optString(DevinHttpFlagsApi.KEY_SUMMERY_OF_ERROR)?.takeIf { it.isNotEmpty() }?.let { entry.put("_error", it) }
             request.endedAtUtcMs?.takeIf { FLAG_END_FROM_ROW_DATE in request.flags }?.let { end ->
                 // HAR has no field for an estimated end, so this is a Devin field on the entry.
-                entry.put("_time_total_estimated_ms", end - request.startedAtUtcMs)
+                val totalMs = end - request.startedAtUtcMs
+                entry.put("_time_total_estimated_ms", totalMs)
+                coverWholeRequest(entry, totalMs)
             }
             entry.put(
                 "comment",
@@ -465,7 +467,8 @@ internal class SessionReportBuilder(
                 put("creator", JSONObject().apply {
                     put("name", "devin_present")
                     put("version", BuildConfig.VERSION_NAME)
-                    put("comment", "One entry per request of the session, as the app's network writer stored it")
+                    put("comment", "One entry per request of the session, as the app's network writer stored it. " +
+                        "time covers the whole request when its body arrived after its response headers")
                 })
                 put("pages", JSONArray().put(page))
                 put("entries", entries)
@@ -623,6 +626,20 @@ internal class SessionReportBuilder(
         )
 
         private fun zipFileName(sessionId: String) = "devin-session-${sessionId.take(8)}.zip"
+
+        /**
+         * The stored `time` of a request ends when its response headers arrived. When its body kept arriving,
+         * the whole request is longer, and that is the time a reader of the HAR looks at. The wait for the
+         * headers stays as it was stored; the body gets the rest.
+         */
+        internal fun coverWholeRequest(entry: JSONObject, totalMs: Long) {
+            val timings = entry.optJSONObject("timings") ?: return
+            val waitMs = timings.optLong("wait", -1L)
+            // A failed request has no wait time, and a request whose body came at once is already whole.
+            if (waitMs < 0 || totalMs <= waitMs) return
+            timings.put("receive", totalMs - waitMs)
+            entry.put("time", totalMs)
+        }
     }
 }
 
