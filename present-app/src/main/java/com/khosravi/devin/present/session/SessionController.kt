@@ -17,6 +17,7 @@ import com.khosravi.devin.present.session.SessionContract.KEY_HOST_VERSION_NAME
 import com.khosravi.devin.present.session.SessionContract.KEY_PROTOCOL_VERSION
 import com.khosravi.devin.present.session.SessionContract.KEY_REQUEST_ID
 import com.khosravi.devin.present.session.SessionContract.KEY_SDK_VERSION
+import com.khosravi.devin.present.tmpFileForCache
 import java.io.File
 import java.util.UUID
 
@@ -87,6 +88,7 @@ class SessionController private constructor(private val app: Application) {
     private val appPref = AppPref(app)
     private val callerResolver = SessionCallerResolver(app, appPref)
     private val notifications = SessionNotifications(app)
+    private val reportBuilder = SessionReportBuilder(app, store, ::onReportBuilt)
     private val mainHandler = Handler(Looper.getMainLooper())
     private val listeners = ArrayList<Listener>()
     private val lock = Any()
@@ -343,6 +345,17 @@ class SessionController private constructor(private val app: Application) {
         if (final.state == SessionState.CANCELLED) store.deleteVideo(final.sessionId)
         store.save(final)
         notifyChanged()
+        // The report waits for the lines that are still on their way to Devin.
+        if (final.state == SessionState.READY || final.state == SessionState.INCOMPLETE) {
+            reportBuilder.buildLater(final.sessionId, SessionReportBuilder.LATE_GRACE_MS)
+        }
+    }
+
+    /** The report of [record] is written: Devin's screen shows it and the notification leads to it. */
+    private fun onReportBuilt(record: SessionRecord) {
+        val summary = reportBuilder.summary(record.sessionId)
+        if (summary != null && notifications.areNotificationsEnabled()) notifications.showReport(record, summary)
+        notifyChanged()
     }
 
     /**
@@ -356,6 +369,8 @@ class SessionController private constructor(private val app: Application) {
             val recorded = record.copy(videoSizeBytes = videoSize)
             if (record.state == SessionState.RECORDING && record.frameCount > 0 && videoSize > 0) {
                 store.save(recorded.copy(state = SessionState.INCOMPLETE, stopReason = StopReason.PROCESS_DEATH, detail = PROCESS_DEATH_DETAIL))
+                // The report is built now: the lines of that run have arrived long ago, or never.
+                reportBuilder.buildLater(record.sessionId, 0)
             } else {
                 store.deleteVideo(record.sessionId)
                 store.save(recorded.copy(state = SessionState.CANCELLED, stopReason = StopReason.PROCESS_DEATH, detail = PROCESS_DEATH_DETAIL))
@@ -399,9 +414,32 @@ class SessionController private constructor(private val app: Application) {
     fun delete(sessionId: String): Boolean = synchronized(lock) {
         if (sessions().any { it.sessionId == sessionId && it.state.isActive }) return false
         store.delete(sessionId)
+        // The copies that were handed to other apps go too.
+        reportBuilder.deleteSharedCopy(sessionId)
+        app.tmpFileForCache(SHARED_VIDEO_PREFIX + sessionId + ".mp4").delete()
+        notifications.cancelReport()
         notifyChanged()
         true
     }
+
+    // --- The report, for Devin's screen. ---
+
+    /** What the report of [sessionId] holds, or `null` when it has not been built. */
+    fun reportSummary(sessionId: String): SessionReportSummary? = reportBuilder.summary(sessionId)
+
+    /**
+     * Builds the report of an ended session that has none, for example one that ended while an
+     * earlier Devin version was installed. Call off the main thread.
+     */
+    fun buildReport(sessionId: String) {
+        val record = store.load(sessionId) ?: return
+        if (!record.state.isOver || record.state == SessionState.CANCELLED || reportBuilder.summary(sessionId) != null) return
+        reportBuilder.build(record)
+        onReportBuilt(record)
+    }
+
+    /** One ZIP with the report and the video of [record], in Devin's cache folder. Call off the main thread. */
+    fun sharePackage(record: SessionRecord): File = reportBuilder.zip(record)
 
     /** Whether [packageName] may start sessions: its signing certificate is approved, or it is Devin's own. */
     fun isCallerApproved(packageName: String): Boolean = callerResolver.isApproved(packageName)
@@ -454,6 +492,9 @@ class SessionController private constructor(private val app: Application) {
 
     companion object {
         private const val SESSIONS_DIR = "sessions"
+
+        /** Name of the copy of a session's video that Devin hands to a video player. */
+        private const val SHARED_VIDEO_PREFIX = "session_"
 
         /** A request Devin started itself may wait this long before its consent screen opens. */
         private const val UNCONSUMED_TIMEOUT_MS = 10 * 60_000L

@@ -2,6 +2,7 @@ package com.khosravi.devin.present.session
 
 import android.content.ActivityNotFoundException
 import android.content.Intent
+import android.net.Uri
 import android.os.Build
 import android.provider.Settings
 import android.widget.Toast
@@ -26,13 +27,15 @@ import java.util.Date
 
 /**
  * Devin's session screen: where a tester starts a recording without shaking, follows the active
- * session, stops it, plays or deletes past recordings, and decides which apps may start sessions.
+ * session, stops it, reviews or shares the report of a finished session, plays or deletes past
+ * recordings, and decides which apps may start sessions.
  */
 class SessionActivity : BaseActivity(), SessionController.Listener {
 
     private val controller by lazy { SessionController.get(application as android.app.Application) }
 
     private var sessions by mutableStateOf<List<SessionRecord>>(emptyList())
+    private var summaries by mutableStateOf<Map<String, SessionReportSummary>>(emptyMap())
     private var clients by mutableStateOf<List<String>>(emptyList())
     private var labels by mutableStateOf<Map<String, String>>(emptyMap())
     private var digests by mutableStateOf<Map<String, String>>(emptyMap())
@@ -43,12 +46,23 @@ class SessionActivity : BaseActivity(), SessionController.Listener {
     private var pickerOpen by mutableStateOf(false)
     private var detail by mutableStateOf<SessionRecord?>(null)
 
+    /** The session to open once the list is loaded, when the screen was opened for one session. */
+    private var pendingDetailId: String? = null
+
+    /** The session whose ZIP is written to the place the tester picked. */
+    private var saveTarget: SessionRecord? = null
+
     private val notificationPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission(),
     ) { refresh() }
 
+    private val saveCopyLauncher = registerForActivityResult(
+        ActivityResultContracts.CreateDocument("application/zip"),
+    ) { target -> saveTarget?.let { record -> if (target != null) writePackageTo(record, target) } }
+
     override fun onCreate(savedInstanceState: android.os.Bundle?) {
         super.onCreate(savedInstanceState)
+        pendingDetailId = intent.getStringExtra(EXTRA_SESSION_ID)
         testClientId = appPref.sessionTestClientId
         startNotificationEnabled = appPref.sessionStartNotificationEnabled
         controller.addListener(this)
@@ -56,6 +70,7 @@ class SessionActivity : BaseActivity(), SessionController.Listener {
             DevinScreen {
                 SessionScreen(
                     sessions = sessions,
+                    summaries = summaries,
                     labels = labels,
                     testClientId = testClientId,
                     startNotificationEnabled = startNotificationEnabled,
@@ -80,10 +95,19 @@ class SessionActivity : BaseActivity(), SessionController.Listener {
                     onDetailDismiss = { detail = null },
                     onPlayClick = ::play,
                     onDeleteClick = ::delete,
+                    onShareClick = ::share,
+                    onSaveClick = ::saveCopy,
                     onApprovedChange = ::setApproved,
                 )
             }
         }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        // Opened for one session, for example from the "View report" notification.
+        pendingDetailId = intent.getStringExtra(EXTRA_SESSION_ID)
+        refresh()
     }
 
     override fun onResume() {
@@ -108,12 +132,23 @@ class SessionActivity : BaseActivity(), SessionController.Listener {
             val newDigests = clientPackages.associateWith { controller.certificateDigestOf(it).orEmpty() }
             val newApproved = clientPackages.filterTo(HashSet()) { controller.isCallerApproved(it) }
             val newSessions = controller.sessions()
+            val newSummaries = HashMap<String, SessionReportSummary>()
+            newSessions.filter { it.state == SessionState.READY || it.state == SessionState.INCOMPLETE }.forEach { record ->
+                // A session that ended without a report, for example while an older Devin was installed, gets it now.
+                if (controller.reportSummary(record.sessionId) == null) runCatching { controller.buildReport(record.sessionId) }
+                controller.reportSummary(record.sessionId)?.let { newSummaries[record.sessionId] = it }
+            }
             withContext(Dispatchers.Main) {
                 clients = clientPackages
                 labels = newLabels
                 digests = newDigests
                 approvedPackages = newApproved
                 sessions = newSessions
+                summaries = newSummaries
+                pendingDetailId?.let { id -> newSessions.firstOrNull { it.sessionId == id } }?.let { record ->
+                    pendingDetailId = null
+                    detail = record
+                }
             }
         }
     }
@@ -167,10 +202,50 @@ class SessionActivity : BaseActivity(), SessionController.Listener {
     }
 
     private fun delete(record: SessionRecord) {
-        tmpFileForCache("session_${record.sessionId}.mp4").delete()
+        // The controller also removes the copies that were handed to other apps.
         detail = null
         if (!controller.delete(record.sessionId)) {
             Toast.makeText(this, R.string.session_delete_active, Toast.LENGTH_LONG).show()
+        }
+    }
+
+    /** Hands one ZIP, with temporary read access, to the app the tester picks. */
+    private fun share(record: SessionRecord) {
+        launch(Dispatchers.IO) {
+            val zip = controller.sharePackage(record)
+            withContext(Dispatchers.Main) {
+                val send = Intent(Intent.ACTION_SEND)
+                    .setType("application/zip")
+                    .putExtra(Intent.EXTRA_STREAM, toUriByFileProvider(zip))
+                    .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                try {
+                    startActivity(Intent.createChooser(send, getString(R.string.session_report_share_title)))
+                } catch (exception: ActivityNotFoundException) {
+                    Toast.makeText(this@SessionActivity, R.string.session_report_no_share_target, Toast.LENGTH_LONG).show()
+                }
+            }
+        }
+    }
+
+    /** Lets the tester copy the ZIP to a place of their choice, for example to inspect it on a computer. */
+    private fun saveCopy(record: SessionRecord) {
+        saveTarget = record
+        saveCopyLauncher.launch("devin-session-${record.sessionId.take(8)}.zip")
+    }
+
+    private fun writePackageTo(record: SessionRecord, target: Uri) {
+        saveTarget = null
+        launch(Dispatchers.IO) {
+            val written = try {
+                contentResolver.openOutputStream(target, "wt")?.use { output ->
+                    controller.sharePackage(record).inputStream().use { it.copyTo(output) }
+                } != null
+            } catch (exception: Exception) {
+                false
+            }
+            if (!written) withContext(Dispatchers.Main) {
+                Toast.makeText(this@SessionActivity, R.string.session_report_save_failed, Toast.LENGTH_LONG).show()
+            }
         }
     }
 

@@ -97,6 +97,35 @@ class SessionNotifications(private val context: Context) {
 
     fun cancelRecording() = notificationManager.cancel(RECORDING_NOTIFICATION_ID)
 
+    fun cancelReport() = notificationManager.cancel(REPORT_NOTIFICATION_ID)
+
+    /** "View report": the report of [record] is ready. Tapping it opens the session in Devin. */
+    fun showReport(record: SessionRecord, summary: SessionReportSummary) {
+        ensureChannel(REPORT_CHANNEL_ID, R.string.session_report_channel)
+        val open = PendingIntent.getActivity(
+            context,
+            REQUEST_OPEN_REPORT,
+            Intent(context, SessionActivity::class.java)
+                .putExtra(EXTRA_SESSION_ID, record.sessionId)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+        val notification = NotificationCompat.Builder(context, REPORT_CHANNEL_ID)
+            .setSmallIcon(R.drawable.ic_notification_logo)
+            .setContentTitle(context.getString(R.string.session_report_title, appLabel(record.clientPackage)))
+            .setContentText(context.getString(R.string.session_report_text, summary.eventsInWindow, summary.requestsIncluded))
+            .setContentIntent(open)
+            .setAutoCancel(true)
+            .setOnlyAlertOnce(true)
+            .setCategory(NotificationCompat.CATEGORY_STATUS)
+            .build()
+        try {
+            notificationManager.notify(REPORT_NOTIFICATION_ID, notification)
+        } catch (exception: SecurityException) {
+            // The permission was revoked in between; Devin's session screen holds the report too.
+        }
+    }
+
     /** Whether the recording notification can be shown at all, on this device and for Devin. */
     fun areNotificationsEnabled(): Boolean {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
@@ -124,10 +153,13 @@ class SessionNotifications(private val context: Context) {
     companion object {
         private const val START_CHANNEL_ID = "qa_session_start"
         private const val RECORDING_CHANNEL_ID = "qa_session_recording"
+        private const val REPORT_CHANNEL_ID = "qa_session_report"
         private const val START_NOTIFICATION_ID = 7301
         private const val RECORDING_NOTIFICATION_ID = 7302
+        private const val REPORT_NOTIFICATION_ID = 7303
         private const val REQUEST_STOP = 7401
         private const val REQUEST_OPEN_SESSIONS = 7402
         private const val REQUEST_OPEN_CONSENT = 7403
+        private const val REQUEST_OPEN_REPORT = 7404
     }
 }

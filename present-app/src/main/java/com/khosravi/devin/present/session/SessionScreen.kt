@@ -55,6 +55,7 @@ private val MIN_ROW_HEIGHT = 48.dp
 @Composable
 fun SessionScreen(
     sessions: List<SessionRecord>,
+    summaries: Map<String, SessionReportSummary>,
     labels: Map<String, String>,
     testClientId: String?,
     startNotificationEnabled: Boolean,
@@ -79,6 +80,8 @@ fun SessionScreen(
     onDetailDismiss: () -> Unit,
     onPlayClick: (SessionRecord) -> Unit,
     onDeleteClick: (SessionRecord) -> Unit,
+    onShareClick: (SessionRecord) -> Unit,
+    onSaveClick: (SessionRecord) -> Unit,
     onApprovedChange: (String, Boolean) -> Unit,
 ) {
     Scaffold(
@@ -184,12 +187,15 @@ fun SessionScreen(
     if (detail != null) {
         SessionDetailDialog(
             record = detail,
+            report = summaries[detail.sessionId],
             appLabel = labels[detail.clientPackage] ?: detail.clientPackage,
             timeText = timeText,
             durationText = durationText,
             sizeText = sizeText,
             onPlayClick = { onPlayClick(detail) },
             onDeleteClick = { onDeleteClick(detail) },
+            onShareClick = { onShareClick(detail) },
+            onSaveClick = { onSaveClick(detail) },
             onDismiss = onDetailDismiss,
         )
     }
@@ -399,12 +405,15 @@ private fun ClientPickerDialog(
 @Composable
 private fun SessionDetailDialog(
     record: SessionRecord,
+    report: SessionReportSummary?,
     appLabel: String,
     timeText: (Long) -> String,
     durationText: (SessionRecord) -> String,
     sizeText: (SessionRecord) -> String,
     onPlayClick: () -> Unit,
     onDeleteClick: () -> Unit,
+    onShareClick: () -> Unit,
+    onSaveClick: () -> Unit,
     onDismiss: () -> Unit,
 ) {
     AlertDialog(
@@ -423,11 +432,25 @@ private fun SessionDetailDialog(
                 DetailLine(stringResource(R.string.session_detail_state), record.state.text())
                 record.stopReason?.let { DetailLine(stringResource(R.string.session_detail_reason), it.text()) }
                 record.detail?.let { DetailLine(stringResource(R.string.session_detail_detail), it) }
+
+                // A cancelled session has no report: nothing of it was recorded.
+                if (report != null) {
+                    ReportSection(record, report, timeText)
+                } else if (record.state == SessionState.READY || record.state == SessionState.INCOMPLETE) {
+                    Summary(stringResource(R.string.session_report_building))
+                }
             }
         },
         confirmButton = {
-            if (record.hasVideo) {
-                TextButton(onClick = onPlayClick) { Text(stringResource(R.string.session_action_play)) }
+            Row {
+                // Only an ended session with a report can be shared: an active one is still being written.
+                if (report != null) {
+                    TextButton(onClick = onShareClick) { Text(stringResource(R.string.session_action_share)) }
+                    TextButton(onClick = onSaveClick) { Text(stringResource(R.string.session_action_save)) }
+                }
+                if (record.hasVideo) {
+                    TextButton(onClick = onPlayClick) { Text(stringResource(R.string.session_action_play)) }
+                }
             }
         },
         dismissButton = {
@@ -441,6 +464,69 @@ private fun SessionDetailDialog(
         }
     )
 }
+
+/** What the report holds, so the tester can check it before it leaves Devin. */
+@Composable
+private fun ReportSection(record: SessionRecord, report: SessionReportSummary, timeText: (Long) -> String) {
+    Column(modifier = Modifier.padding(top = MaterialTheme.spacing.small)) {
+        Text(
+            text = stringResource(R.string.session_report_section),
+            style = MaterialTheme.typography.titleSmall,
+            color = MaterialTheme.colorScheme.primary,
+        )
+        if (report.incomplete) {
+            Text(
+                text = stringResource(R.string.session_report_incomplete_warning),
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.error,
+            )
+        }
+        if (report.windowStartUtcMs > 0 && report.windowEndUtcMs > 0) {
+            DetailLine(stringResource(R.string.session_report_window), stringResource(R.string.session_report_window_format, timeText(report.windowStartUtcMs), timeText(report.windowEndUtcMs)))
+        }
+        DetailLine(stringResource(R.string.session_report_event_lines), report.eventsInWindow.toString())
+        if (report.eventsArrivedAfterLastFrame > 0) {
+            Summary(stringResource(R.string.session_report_late_events, report.eventsArrivedAfterLastFrame))
+        }
+        report.events.take(REVIEW_LINE_LIMIT).forEach { event ->
+            Text(
+                text = "${offsetText(event.offsetMs)}  ${event.tag}  ${event.value.take(REVIEW_VALUE_LENGTH)}",
+                style = MaterialTheme.typography.bodySmall,
+                color = if (event.late) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.onSurface,
+            )
+        }
+        if (report.events.size > REVIEW_LINE_LIMIT) Summary(stringResource(R.string.session_report_more_lines, report.events.size - REVIEW_LINE_LIMIT))
+
+        DetailLine(stringResource(R.string.session_report_request_lines), report.requestsIncluded.toString())
+        if (report.requestsWithoutResponse > 0) Summary(stringResource(R.string.session_report_pending_requests, report.requestsWithoutResponse))
+        if (report.requestsCrossingAnEdge > 0) Summary(stringResource(R.string.session_report_crossing_requests, report.requestsCrossingAnEdge))
+        report.requests.take(REVIEW_LINE_LIMIT).forEach { request ->
+            Text(
+                text = "${offsetText(request.offsetStartMs)}  ${request.method}  ${request.url}  ${request.outcome}",
+                style = MaterialTheme.typography.bodySmall,
+            )
+        }
+        if (report.requests.size > REVIEW_LINE_LIMIT) Summary(stringResource(R.string.session_report_more_lines, report.requests.size - REVIEW_LINE_LIMIT))
+
+        if (report.rowsOfOtherApps > 0) Summary(stringResource(R.string.session_report_other_apps, report.rowsOfOtherApps))
+        if (report.gapExplanations.isNotEmpty()) {
+            Spacer(Modifier.height(MaterialTheme.spacing.small))
+            Text(text = stringResource(R.string.session_report_gaps), style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
+            report.gapExplanations.forEach { Summary(it) }
+        }
+        Spacer(Modifier.height(MaterialTheme.spacing.small))
+        Summary(stringResource(R.string.session_report_raw_warning))
+    }
+}
+
+/** An offset from the first frame, in seconds, with its sign: for example `+12.3 s`. */
+private fun offsetText(offsetMs: Long): String {
+    val sign = if (offsetMs < 0) "-" else "+"
+    return "$sign${"%.1f".format(kotlin.math.abs(offsetMs) / 1_000.0)} s"
+}
+
+private const val REVIEW_LINE_LIMIT = 40
+private const val REVIEW_VALUE_LENGTH = 120
 
 @Composable
 private fun DetailLine(name: String, value: String) {

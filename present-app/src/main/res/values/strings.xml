@@ -278,5 +278,30 @@
     <string name="session_start_channel">Record a session</string>
     <string name="session_start_title">Record a QA session</string>
     <string name="session_start_text">Tap to record the screen while you use %1$s</string>
+    <string name="session_report_channel">Session reports</string>
+    <string name="session_report_title">Report ready: %1$s</string>
+    <string name="session_report_text">%1$d events and %2$d requests. Tap to review the report</string>
+    <string name="session_report_section">Report</string>
+    <string name="session_report_building">The report is being prepared. Open this session again in a few seconds.</string>
+    <string name="session_report_incomplete_warning">Incomplete session: the recording did not end the way you asked. The report covers what was recorded.</string>
+    <string name="session_report_window">Recording window</string>
+    <string name="session_report_window_format">%1$s to %2$s</string>
+    <string name="session_report_events">Events in the recording: %1$d</string>
+    <string name="session_report_late_events">Arrived after the last frame, not verified: %1$d</string>
+    <string name="session_report_requests">Requests in the recording: %1$d</string>
+    <string name="session_report_pending_requests">Requests without a response: %1$d</string>
+    <string name="session_report_crossing_requests">Requests that cross the start or the end: %1$d</string>
+    <string name="session_report_other_apps">Lines of other apps in the same time, left out: %1$d</string>
+    <string name="session_report_event_lines">Events</string>
+    <string name="session_report_request_lines">Requests</string>
+    <string name="session_report_more_lines">%1$d more</string>
+    <string name="session_report_gaps">What this report cannot tell</string>
+    <string name="session_report_raw_warning">The report holds the app\'s own log lines and request details, including any credentials the app sent or logged. Record test sessions only.</string>
+    <string name="session_action_share">Share report</string>
+    <string name="session_action_save">Save a copy</string>
+    <string name="session_report_share_title">Share the QA session report</string>
+    <string name="session_report_no_share_target">No app can receive the report. Save a copy instead.</string>
+    <string name="session_report_save_failed">The report could not be saved</string>
+    <string name="session_report_pending">no response yet</string>
 
 </resources>
