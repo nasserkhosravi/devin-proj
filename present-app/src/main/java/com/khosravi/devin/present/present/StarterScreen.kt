@@ -38,6 +38,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
@@ -60,6 +61,7 @@ fun StarterScreen(
     clients: List<ClientData>,
     clientInfo: Map<String, ClientDisplayInfo>,
     onClientClick: (ClientData) -> Unit,
+    onSessionClick: () -> Unit,
     areNotificationsEnabled: Boolean,
     onNotificationsDisabledClick: () -> Unit,
     isRefreshing: Boolean,
@@ -80,6 +82,9 @@ fun StarterScreen(
             TopAppBar(
                 title = { Text(stringResource(R.string.client_selection_title)) },
                 actions = {
+                    IconButton(onClick = onSessionClick) {
+                        Icon(painterResource(R.drawable.ic_bug_report_24px), contentDescription = stringResource(R.string.session_menu_open))
+                    }
                     IconButton(onClick = onRefresh) {
                         Icon(Icons.Default.Refresh, contentDescription = stringResource(R.string.menu_refresh))
                     }

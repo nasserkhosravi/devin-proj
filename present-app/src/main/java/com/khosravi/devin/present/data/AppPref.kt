@@ -118,6 +118,28 @@ class AppPref @Inject constructor(appContext: Context) {
         pref.edit { putString(clientId.plus("/$KEY_LAST_CONFIRMED_PASSWORD"), password) }
     }
 
+    /** `"<package>|<certificate SHA-256>"` of each client app the tester approved to start a session. */
+    val approvedSessionCallers: Set<String>
+        get() = pref.getStringSet(KEY_APPROVED_SESSION_CALLERS, emptySet()).orEmpty()
+
+    fun setSessionCallerApproved(packageName: String, certificateSha256: String, approved: Boolean) {
+        val entry = "$packageName|$certificateSha256"
+        pref.edit {
+            val current = approvedSessionCallers
+            putStringSet(KEY_APPROVED_SESSION_CALLERS, if (approved) current + entry else current - entry)
+        }
+    }
+
+    /** Package id of the client a recording started from Devin itself is attributed to. */
+    var sessionTestClientId: String?
+        get() = pref.getString(KEY_SESSION_TEST_CLIENT_ID, null)
+        set(value) = pref.edit { putString(KEY_SESSION_TEST_CLIENT_ID, value) }
+
+    /** Whether Devin shows its "Record session" notification for the test client. */
+    var sessionStartNotificationEnabled: Boolean
+        get() = pref.getBoolean(KEY_SESSION_START_NOTIFICATION, false)
+        set(value) = pref.edit { putBoolean(KEY_SESSION_START_NOTIFICATION, value) }
+
     companion object {
         private const val KEY_THEME = "theme"
         private const val KEY_GROUP_REPEATED_LOGS = "group_repeated_logs"
@@ -134,5 +156,8 @@ class AppPref @Inject constructor(appContext: Context) {
         private const val KEY_RETENTION_DAYS = "RETENTION_DAYS"
         private const val KEY_RETENTION_MAX_COUNT = "RETENTION_MAX_COUNT"
         private const val KEY_LAST_VACUUM_AT = "LAST_VACUUM_AT"
+        private const val KEY_APPROVED_SESSION_CALLERS = "APPROVED_SESSION_CALLERS"
+        private const val KEY_SESSION_TEST_CLIENT_ID = "SESSION_TEST_CLIENT_ID"
+        private const val KEY_SESSION_START_NOTIFICATION = "SESSION_START_NOTIFICATION"
     }
 }

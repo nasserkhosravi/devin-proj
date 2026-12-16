@@ -25,6 +25,8 @@ import com.khosravi.devin.present.di.ViewModelFactory
 import com.khosravi.devin.present.di.getAppComponent
 import com.khosravi.devin.present.domain.ClientLoginInteractor
 import com.khosravi.devin.present.notification.LogNotificationLaunchCoordinator
+import com.khosravi.devin.present.session.SessionActivity
+import com.khosravi.devin.present.session.SessionController
 import com.khosravi.devin.present.uikit.layout.DevinScreen
 import com.khosravi.devin.present.update.GitHubReleaseSource
 import com.khosravi.devin.present.update.ReleaseInfo
@@ -93,6 +95,7 @@ class StarterActivity : BaseActivity() {
                     clients = clients,
                     clientInfo = clientInfo,
                     onClientClick = { onSelectClient(it, ClientOpenSource.LIST) },
+                    onSessionClick = ::openSessions,
                     areNotificationsEnabled = areNotificationsEnabled,
                     onNotificationsDisabledClick = ::openNotificationSettings,
                     isRefreshing = isRefreshing,
@@ -127,6 +130,8 @@ class StarterActivity : BaseActivity() {
     override fun onResume() {
         super.onResume()
         areNotificationsEnabled = NotificationManagerCompat.from(this).areNotificationsEnabled()
+        // The "Record session" notification follows the settings, and returns after a reboot or a dismissal.
+        SessionController.get(application).updateStartNotification()
         // Log counts change while the log list is open (new logs, clear), so re-read them on return.
         loadClientInfo()
         updateJob = launch {
@@ -153,6 +158,10 @@ class StarterActivity : BaseActivity() {
             Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.fromParts("package", packageName, null))
         }
         startActivity(intent)
+    }
+
+    private fun openSessions() {
+        startActivity(Intent(this, SessionActivity::class.java))
     }
 
     private fun footerText(update: ReleaseInfo?): String = if (update == null) {

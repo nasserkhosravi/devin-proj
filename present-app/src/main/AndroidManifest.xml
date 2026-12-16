@@ -4,6 +4,9 @@
 
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <!-- QA session recording: the foreground service that captures the screen. -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION" />
 
     <!-- Makes client apps visible to PackageManager, so the client list can show their name and icon. -->
     <queries>
@@ -63,6 +66,33 @@
         <activity
             android:name=".present.settings.SettingsActivity"
             android:exported="false" />
+
+        <!-- QA session recording. The consent screen is exported because a client app launches it
+             explicitly, with a request id that Devin has already accepted. -->
+        <activity
+            android:name=".session.SessionActivity"
+            android:exported="false" />
+
+        <activity
+            android:name=".session.SessionRequestActivity"
+            android:exported="true"
+            android:excludeFromRecents="true"
+            android:taskAffinity=""
+            android:launchMode="singleTop" />
+
+        <service
+            android:name=".session.RecordingService"
+            android:exported="false"
+            android:foregroundServiceType="mediaProjection" />
+
+        <receiver
+            android:name=".session.SessionActionReceiver"
+            android:exported="false" />
+
+        <provider
+            android:name=".session.SessionProvider"
+            android:authorities="com.khosravi.devin.present.session"
+            android:exported="true" />
 
         <provider
             android:name="androidx.core.content.FileProvider"
