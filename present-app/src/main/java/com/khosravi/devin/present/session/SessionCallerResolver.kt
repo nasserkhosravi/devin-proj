@@ -19,15 +19,18 @@ import java.security.MessageDigest
  * - its signing certificate is one of the certificates the tester approved for it in Devin's
  *   Session screen, or it is the certificate Devin itself is signed with. The second rule
  *   covers two debug builds made on one workstation, which share the debug key.
+ *
+ * The class is open and [resolve] can be replaced, so that tests can decide the caller without
+ * the package manager.
  */
-class SessionCallerResolver(
+open class SessionCallerResolver(
     private val context: Context,
     private val appPref: AppPref,
 ) {
     private val packageManager = context.packageManager
 
     /** The package name of the app behind [callingUid], when it is an approved client. */
-    fun resolve(callingUid: Int, registeredClients: Set<String>): String? {
+    open fun resolve(callingUid: Int, registeredClients: Set<String>): String? {
         val packages = packageManager.getPackagesForUid(callingUid) ?: return null
         // A shared user ID maps one UID to several packages. Each is judged by its own certificate,
         // and the UID is accepted only when exactly one of them qualifies.

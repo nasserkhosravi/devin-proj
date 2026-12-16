@@ -108,11 +108,14 @@ interface SessionRecorder {
  * The methods are synchronized and only read or write small files, so the provider, the
  * recording service and the screens can call them from any thread.
  */
-class SessionController private constructor(private val app: Application) {
+class SessionController internal constructor(
+    private val app: Application,
+    /** Decides which app is calling. Devin's own reads the package manager; a test passes a stand-in. */
+    private val callerResolver: SessionCallerResolver = SessionCallerResolver(app, AppPref(app)),
+) {
 
     private val store = SessionStore(app.filesDir.resolve(SESSIONS_DIR))
     private val appPref = AppPref(app)
-    private val callerResolver = SessionCallerResolver(app, appPref)
     private val notifications = SessionNotifications(app)
     private val reportBuilder = SessionReportBuilder(app, store, ::onReportBuilt)
     private val mainHandler = Handler(Looper.getMainLooper())
