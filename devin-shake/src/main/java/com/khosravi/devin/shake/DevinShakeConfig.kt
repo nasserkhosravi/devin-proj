@@ -3,7 +3,7 @@ package com.khosravi.devin.shake
 /**
  * Settings for [DevinShake.init].
  *
- * @property trustedDevinCertificates SHA-256 digests of the signing certificates of the Devin App
+ * @property devinCertificates SHA-256 digests of the signing certificates of the Devin App
  * builds this app may start a session from. A Devin App signed with another certificate is not
  * used. Digests are accepted with or without `:` separators, as printed by `keytool -list -v` or
  * `apksigner verify --print-certs`. At least one is required.
