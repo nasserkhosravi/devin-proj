@@ -1,0 +1,359 @@
+package com.khosravi.devin.shake
+
+import android.app.Activity
+import android.app.Application
+import android.content.Context
+import android.content.Intent
+import android.content.ActivityNotFoundException
+import android.content.pm.PackageInfo
+import android.content.pm.PackageManager
+import android.hardware.Sensor
+import android.hardware.SensorManager
+import android.os.Build
+import android.os.Bundle
+import android.os.Handler
+import android.os.HandlerThread
+import android.os.Looper
+import android.os.SystemClock
+import android.util.Log
+import java.lang.ref.WeakReference
+import java.util.UUID
+import java.util.concurrent.atomic.AtomicInteger
+
+/**
+ * Runs shake detection for [DevinShake]. Everything it does runs on its own handler thread,
+ * except starting the Devin consent screen, which must run on the main thread.
+ *
+ * A shake sends one request to the Devin App. From then on, and until Devin reports that the
+ * session it started is over, shakes are ignored.
+ */
+internal class ShakeController(
+    private val app: Application,
+    private val config: DevinShakeConfig,
+) {
+    private val thread = HandlerThread("DevinShake").also { it.start() }
+    private val handler = Handler(thread.looper)
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val sensorManager = app.getSystemService(Context.SENSOR_SERVICE) as SensorManager
+    private val verifier = DevinVerifier(app.packageManager, config.trustedDevinCertificates)
+    private val detector = ShakeDetector(THRESHOLD_G, MIN_SHAKE_INTERVAL_MS, ::onShake)
+    private val lifecycle = HostLifecycle()
+    private val syncRunnable = Runnable { sync() }
+
+    /** Changed on the main thread, read from every thread. */
+    private val resumedActivityCount = AtomicInteger(0)
+    private var resumedActivity: WeakReference<Activity>? = null
+
+    /** The fields below belong to the handler thread. */
+    private var started = false
+    private var sensorRegistered = false
+
+    /** `false` from a shake until Devin reports that the session it started is over. */
+    private var armed = true
+
+    /** The request of the last accepted shake, which is followed with `getSessionState`. */
+    private var followedRequestId: String? = null
+    private var hostRunId: String? = null
+
+    /** Does nothing outside the main process: a shake needs a resumed Activity of this app. */
+    fun start() {
+        if (started || !isMainProcess(app)) return
+        started = true
+        app.registerActivityLifecycleCallbacks(lifecycle)
+    }
+
+    fun stop() {
+        if (!started) return
+        started = false
+        app.unregisterActivityLifecycleCallbacks(lifecycle)
+        handler.post {
+            handler.removeCallbacksAndMessages(null)
+            unregisterSensor()
+        }
+        thread.quitSafely()
+    }
+
+    private fun onHostResumed() {
+        registerSensor()
+        // Coming back from Devin: ask at once whether the session is over.
+        if (followedRequestId != null) {
+            handler.removeCallbacks(syncRunnable)
+            sync()
+        }
+    }
+
+    private fun onHostPaused() {
+        if (resumedActivityCount.get() == 0) {
+            handler.removeCallbacks(syncRunnable)
+            unregisterSensor()
+        }
+    }
+
+    private fun registerSensor() {
+        if (sensorRegistered) return
+        // A device without an accelerometer stays usable; it only never reports a shake.
+        val accelerometer = sensorManager.getDefaultSensor(Sensor.TYPE_ACCELEROMETER) ?: return
+        sensorRegistered = sensorManager.registerListener(detector, accelerometer, SensorManager.SENSOR_DELAY_UI, handler)
+    }
+
+    private fun unregisterSensor() {
+        if (!sensorRegistered) return
+        sensorManager.unregisterListener(detector)
+        sensorRegistered = false
+    }
+
+    private fun onShake() {
+        if (!armed || resumedActivityCount.get() == 0) return
+        armed = false
+        emit(DevinShakeEvent.ShakeDetected())
+
+        val requestId = UUID.randomUUID().toString()
+        val response = try {
+            if (verifier.trustedDevinPackage() == null) {
+                fail(REASON_DEVIN_NOT_TRUSTED)
+                return
+            }
+            app.contentResolver.call(
+                SessionContract.SESSION_URI,
+                SessionContract.METHOD_START,
+                null,
+                buildRequest(requestId),
+            )
+        } catch (exception: Exception) {
+            Log.w(TAG, "The session request could not be sent", exception)
+            fail(REASON_REQUEST_FAILED)
+            return
+        }
+
+        val status = response?.getString(SessionContract.KEY_STATUS)
+        val detail = response?.getString(SessionContract.KEY_DETAIL)
+        when (status) {
+            SessionContract.STATUS_OK -> onAccepted(requestId, response?.getString(SessionContract.KEY_SESSION_ID))
+            SessionContract.STATUS_DUPLICATE -> {
+                // Devin did not record this request, so there is nothing to follow. Another
+                // request or session is active; a later shake asks again.
+                emit(DevinShakeEvent.RequestRejected(status, detail))
+                rearmLater(RETRY_INTERVAL_MS)
+            }
+            SessionContract.STATUS_EXPIRED -> {
+                emit(DevinShakeEvent.RequestRejected(status, detail))
+                rearmLater(COOLDOWN_MS)
+            }
+            else -> {
+                emit(DevinShakeEvent.RequestRejected(status ?: STATUS_MISSING, detail))
+                rearmLater(COOLDOWN_MS)
+            }
+        }
+    }
+
+    private fun onAccepted(requestId: String, sessionId: String?) {
+        followedRequestId = requestId
+        mainHandler.post {
+            // The host lost the foreground on the way: Devin must not show its consent screen.
+            if (resumedActivityCount.get() == 0) {
+                abandonOnHandlerThread(requestId, REASON_HOST_NOT_IN_FOREGROUND)
+                return@post
+            }
+            try {
+                resumedActivity?.get()?.startActivity(Intent().apply {
+                    component = SessionContract.SESSION_COMPONENT
+                    putExtra(SessionContract.KEY_REQUEST_ID, requestId)
+                    // Devin's screen has no task affinity, so it opens in a task of its own and
+                    // leaves this app's task unchanged.
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }) ?: throw ActivityNotFoundException("No resumed Activity")
+            } catch (exception: ActivityNotFoundException) {
+                abandonOnHandlerThread(requestId, REASON_DEVIN_ACTIVITY_MISSING)
+                return@post
+            }
+            handler.post {
+                emit(DevinShakeEvent.SessionLaunched(requestId, sessionId))
+                scheduleSync()
+            }
+        }
+    }
+
+    /** Called on the handler thread when [requestId] was accepted but must not become a session. */
+    private fun abandonOnHandlerThread(requestId: String, reason: String) {
+        followedRequestId = null
+        cancel(requestId)
+        fail(reason)
+    }
+
+    /** Asks Devin about the last started session. Re-arms once Devin reports it is over. */
+    private fun sync() {
+        val requestId = followedRequestId ?: return
+        val state = queryState(requestId)
+        when {
+            // Devin cannot be reached now. Ask again later, and stay disarmed meanwhile.
+            state == null -> scheduleSync()
+            state in SessionContract.ACTIVE_STATES -> scheduleSync()
+            else -> {
+                followedRequestId = null
+                armed = true
+                emit(DevinShakeEvent.SessionState(state))
+            }
+        }
+    }
+
+    private fun scheduleSync() {
+        handler.removeCallbacks(syncRunnable)
+        handler.postDelayed(syncRunnable, SYNC_INTERVAL_MS)
+    }
+
+    private fun queryState(requestId: String): String? {
+        val response = try {
+            if (verifier.trustedDevinPackage() == null) return SessionContract.STATUS_NOT_FOUND
+            app.contentResolver.call(
+                SessionContract.SESSION_URI,
+                SessionContract.METHOD_STATE,
+                null,
+                Bundle().apply {
+                    putInt(SessionContract.KEY_PROTOCOL_VERSION, SessionContract.PROTOCOL_VERSION)
+                    putString(SessionContract.KEY_REQUEST_ID, requestId)
+                    putString(SessionContract.KEY_HOST_RUN_ID, hostRunId)
+                },
+            )
+        } catch (exception: Exception) {
+            Log.w(TAG, "The session state could not be read", exception)
+            null
+        }
+        val status = response?.getString(SessionContract.KEY_STATUS) ?: return null
+        return if (status == SessionContract.STATUS_OK) {
+            response.getString(SessionContract.KEY_SESSION_STATE) ?: SessionContract.STATUS_NOT_FOUND
+        } else {
+            status
+        }
+    }
+
+    /** Tells Devin to drop [requestId]. Fails silently: an unconsumed request expires by itself. */
+    private fun cancel(requestId: String) {
+        try {
+            app.contentResolver.call(
+                SessionContract.SESSION_URI,
+                SessionContract.METHOD_CANCEL,
+                null,
+                Bundle().apply {
+                    putInt(SessionContract.KEY_PROTOCOL_VERSION, SessionContract.PROTOCOL_VERSION)
+                    putString(SessionContract.KEY_REQUEST_ID, requestId)
+                },
+            )
+        } catch (exception: Exception) {
+            Log.w(TAG, "The session request could not be cancelled", exception)
+        }
+    }
+
+    private fun fail(reason: String) {
+        emit(DevinShakeEvent.Failed(reason))
+        rearmLater(COOLDOWN_MS)
+    }
+
+    private fun rearmLater(delayMs: Long) {
+        handler.postDelayed({ armed = true }, delayMs)
+    }
+
+    private fun buildRequest(requestId: String): Bundle = Bundle().apply {
+        val runId = hostRunId ?: UUID.randomUUID().toString().also { hostRunId = it }
+        putInt(SessionContract.KEY_PROTOCOL_VERSION, SessionContract.PROTOCOL_VERSION)
+        putString(SessionContract.KEY_REQUEST_ID, requestId)
+        putString(SessionContract.KEY_HOST_RUN_ID, runId)
+        putLong(SessionContract.KEY_CREATED_AT_UTC_MS, System.currentTimeMillis())
+        putLong(SessionContract.KEY_CREATED_AT_ELAPSED_MS, SystemClock.elapsedRealtime())
+        putString(SessionContract.KEY_HOST_PACKAGE, app.packageName)
+        putLong(SessionContract.KEY_HOST_VERSION_CODE, hostVersionCode())
+        putString(SessionContract.KEY_HOST_VERSION_NAME, hostVersionName())
+        putString(SessionContract.KEY_HOST_BUILD_LABEL, config.hostBuildLabel)
+        putString(SessionContract.KEY_SDK_VERSION, BuildConfig.DEVIN_SHAKE_VERSION)
+    }
+
+    private fun hostVersionCode(): Long {
+        val info = hostPackageInfo()
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            info.longVersionCode
+        } else {
+            @Suppress("DEPRECATION")
+            info.versionCode.toLong()
+        }
+    }
+
+    private fun hostVersionName(): String = hostPackageInfo().versionName.orEmpty()
+
+    @Suppress("DEPRECATION")
+    private fun hostPackageInfo(): PackageInfo =
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            app.packageManager.getPackageInfo(app.packageName, PackageManager.PackageInfoFlags.of(0))
+        } else {
+            app.packageManager.getPackageInfo(app.packageName, 0)
+        }
+
+    private fun emit(event: DevinShakeEvent) {
+        val listener = config.listener ?: return
+        try {
+            listener.onEvent(event)
+        } catch (exception: Exception) {
+            Log.w(TAG, "The DevinShake listener failed", exception)
+        }
+    }
+
+    private inner class HostLifecycle : Application.ActivityLifecycleCallbacks {
+        override fun onActivityResumed(activity: Activity) {
+            resumedActivityCount.incrementAndGet()
+            resumedActivity = WeakReference(activity)
+            handler.post { onHostResumed() }
+        }
+
+        override fun onActivityPaused(activity: Activity) {
+            resumedActivityCount.decrementAndGet()
+            if (resumedActivity?.get() === activity) resumedActivity = null
+            handler.post { onHostPaused() }
+        }
+
+        override fun onActivityCreated(activity: Activity, savedInstanceState: Bundle?) = Unit
+
+        override fun onActivityStarted(activity: Activity) = Unit
+
+        override fun onActivityStopped(activity: Activity) = Unit
+
+        override fun onActivitySaveInstanceState(activity: Activity, outState: Bundle) = Unit
+
+        override fun onActivityDestroyed(activity: Activity) = Unit
+    }
+
+    private companion object {
+        private const val TAG = "DevinShake"
+        private const val STATUS_MISSING = "NO_RESPONSE"
+        private const val REASON_DEVIN_NOT_TRUSTED = "devin_not_trusted"
+        private const val REASON_REQUEST_FAILED = "request_failed"
+        private const val REASON_HOST_NOT_IN_FOREGROUND = "host_not_in_foreground"
+        private const val REASON_DEVIN_ACTIVITY_MISSING = "devin_activity_missing"
+
+        /** Gravity multiple above which an accelerometer sample counts as fast. */
+        private const val THRESHOLD_G = 2.7f
+
+        /** Minimum time between two shakes reported by the detector. */
+        private const val MIN_SHAKE_INTERVAL_MS = 1_000L
+
+        /** Time to wait before another shake may send a request, after a failure or a rejection. */
+        private const val COOLDOWN_MS = 1_500L
+
+        /** Time to wait before another shake may send a request after Devin reported a duplicate. */
+        private const val RETRY_INTERVAL_MS = 3_000L
+
+        /** Time to wait before asking Devin again whether the session is over. */
+        private const val SYNC_INTERVAL_MS = 3_000L
+    }
+}
+
+/** The name of the current process, as Android sees it. */
+private fun processName(): String? =
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+        Application.getProcessName()
+    } else {
+        try {
+            java.io.BufferedReader(java.io.FileReader("/proc/self/cmdline")).readLine()?.trimEnd('\u0000')
+        } catch (exception: Exception) {
+            null
+        }
+    }
+
+private fun isMainProcess(app: Application): Boolean = processName() == app.packageName

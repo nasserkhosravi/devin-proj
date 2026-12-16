@@ -1,0 +1,75 @@
+# Devin Shake
+
+An optional module of the Devin Android logging framework. When the user shakes the device while
+an Activity of the host app is in the foreground, the module asks the Devin App to record a QA
+session. The Devin App shows Android's consent prompt, records the screen, and keeps the video.
+
+The module only detects the shake and forwards the request. The host app adds no recording code,
+no overlay and no permission.
+
+## What it does
+
+1. Listens to the accelerometer in the main process, and only while an Activity of the host app is resumed.
+2. On a shake, checks that the installed Devin App is one of the builds the host trusts, by package name and signing certificate.
+3. Sends one request to the Devin App's session provider and receives a session id.
+4. Opens the Devin consent screen once, from the resumed Activity.
+5. Ignores further shakes until the Devin App reports that the session is over.
+
+The host app keeps working normally when the Devin App is not installed, when its certificate is not trusted, or when the device has no accelerometer.
+
+## Add the module
+
+```kotlin
+dependencies {
+    implementation("io.github.nasserkhosravi.devin:shake:0.1.0")
+}
+```
+
+Start it once, from `Application.onCreate`:
+
+```kotlin
+DevinShake.init(
+    application,
+    DevinShakeConfig(
+        // SHA-256 of the Devin App's signing certificate, as `apksigner verify --print-certs` prints it.
+        devinCertificates = listOf("EC:FE:45:…"),
+        // Flavor and build type of this app. Devin stores it with the session.
+        hostBuildLabel = "DevCloudQADebug",
+        // Optional. Receives what the module does, for diagnostics. Never called on the main thread.
+        listener = null,
+    ),
+)
+```
+
+Include the module only in the builds that may record sessions. An excluded build that has no
+dependency on the module contains none of its code.
+
+## Rollback
+
+Remove the dependency. The module merges one entry into the manifest (`<queries>`, which makes
+Devin's session provider visible) and no permission, so nothing else needs to be undone.
+
+## Compatibility
+
+- The module has no dependency. It does not depend on `devin-write` and works with any version of it.
+- It never initializes or re-initializes the writer, and it adds no interceptor.
+- It uses only the Android framework and the Kotlin standard library, so it changes no resolved version of another library.
+- Minimum SDK 24.
+
+## Contract with the Devin App
+
+Both sides follow the same names, kept in `SessionContract` of this module and of the Devin App.
+
+| Step | Call | Answer |
+|---|---|---|
+| Start | `startSession` with `protocol_version`, `request_id`, `host_run_id`, `created_at_utc_ms`, `created_at_elapsed_ms`, `host_package`, `host_version_code`, `host_version_name`, `host_build_label`, `sdk_version` | `status` and, with `OK`, `session_id` |
+| Follow | `getSessionState` with `protocol_version`, `request_id` | `status` and `session_state` |
+| Cancel | `cancelSession` with `protocol_version`, `request_id` | `status` |
+
+Every key carries the prefix `devin.`. Status codes are `OK`, `EXPIRED`, `DUPLICATE`, `OUTDATED`,
+`UNAUTHORIZED` and `NOT_FOUND`. Session states are `pending_consent`, `recording`, `finalizing`,
+`ready`, `incomplete` and `cancelled`.
+
+- A request is valid for 10 seconds, measured on the elapsed realtime clock that all processes on the device share.
+- The Devin App identifies the caller by its UID and signing certificate. Nothing in the request is trusted as identity.
+- The module checks the Devin App before it sends anything. A request is never sent to an app that only holds Devin's package name or provider authority.

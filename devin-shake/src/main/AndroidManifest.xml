@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+    <!-- Makes Devin's session provider visible, so the module can verify Devin before calling it. -->
+    <queries>
+        <provider android:authorities="com.khosravi.devin.present.session" />
+    </queries>
+
+</manifest>
