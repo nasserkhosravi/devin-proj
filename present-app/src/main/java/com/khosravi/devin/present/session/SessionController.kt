@@ -167,6 +167,10 @@ class SessionController internal constructor(
     private val storeReader = Executors.newSingleThreadExecutor { runnable ->
         Thread(runnable, "DevinSessionStoreRead").apply { isDaemon = true }
     }
+    /** Checks and closes video files that no recorder reports on, off the thread that asked for it. */
+    private val fileExecutor = Executors.newSingleThreadExecutor { runnable ->
+        Thread(runnable, "DevinSessionFiles").apply { isDaemon = true }
+    }
     private val listeners = ArrayList<Listener>()
     private val lock = Any()
 
@@ -430,7 +434,8 @@ class SessionController internal constructor(
                     activeRecorder.requestStop()
                 } else {
                     // No recorder is running, so nothing will report: what was saved of the recording is all there is.
-                    closeVideo(stopping, RecordingResult.savedProgress(stopping), null)
+                    // The file is checked and closed off this thread, which may be Devin's main thread.
+                    closeFromSaved(sessionId, failure = null)
                 }
             }
             // Already stopping, or already over.
@@ -438,12 +443,57 @@ class SessionController internal constructor(
         }
     }
 
-    /** Called by the recorder on its own thread once the video file is closed. */
-    fun onRecordingFinished(sessionId: String, result: RecordingResult, failure: String?) = synchronized(lock) {
-        val record = store.load(sessionId) ?: return
+    /**
+     * Called by the recorder on its own thread once the video file is closed.
+     *
+     * The file is checked without the controller's lock, so that a stop, or one of Devin's
+     * screens, is not kept waiting while storage is slow.
+     */
+    fun onRecordingFinished(sessionId: String, result: RecordingResult, failure: String?) =
+        finishVideo(sessionId, result, failure, reasonIfNeverStopped = StopReason.ERROR)
+
+    /**
+     * Checks the closed video file of [sessionId] and ends the recording with what [result]
+     * says. A recording that was never stopped, and whose recorder did not report as intended,
+     * gets [reasonIfNeverStopped].
+     */
+    private fun finishVideo(sessionId: String, result: RecordingResult, failure: String?, reasonIfNeverStopped: StopReason) {
         // `RECORDING` as well as `FINALIZING`: the recorder can also close the file by itself, after an error.
-        if (!record.state.isActive) return
-        closeVideo(record, result, failure)
+        if (synchronized(lock) { store.load(sessionId)?.state?.isActive } != true) return
+        val readability = readabilityOf(sessionId, result)
+        synchronized(lock) {
+            // The session may have changed while its file was checked.
+            val record = store.load(sessionId)?.takeIf { it.state.isActive } ?: return
+            closeVideo(record, result, failure, reasonIfNeverStopped, readability)
+        }
+    }
+
+    /**
+     * Closes the video of a session that no recorder will report on, from what was saved of the
+     * recording. [failure] is what kept the recorder from reporting, or `null` when the tester
+     * stopped a session whose recorder was already gone; a recording that was never stopped then
+     * ends with [reasonIfNeverStopped]. Returns at once; the file is closed on another thread.
+     */
+    private fun closeFromSaved(sessionId: String, failure: String?, reasonIfNeverStopped: StopReason = StopReason.ERROR) = fileExecutor.execute {
+        val record = synchronized(lock) { store.load(sessionId)?.takeIf { it.state.isActive && !it.isVideoClosed } } ?: return@execute
+        finishVideo(sessionId, RecordingResult.savedProgress(record), failure, reasonIfNeverStopped)
+    }
+
+    /** What the checker found when it looked at a closed video file. */
+    private class VideoReadability(val writtenBytes: Long, val readable: Boolean)
+
+    /**
+     * Whether the closed video file of [sessionId] can be offered to the tester: it holds frames,
+     * has bytes, and Android can read it. Reads the file, so it runs without the lock and off the
+     * main thread.
+     */
+    private fun readabilityOf(sessionId: String, result: RecordingResult): VideoReadability {
+        val videoFile = store.videoFile(sessionId)
+        val writtenBytes = videoFile.takeIf { it.isFile }?.length() ?: 0L
+        val readable = result.frameCount > 0 && writtenBytes > 0L && runCatching { videoValidator(videoFile) }
+            .onFailure { Log.w(TAG, "The video file of session $sessionId could not be checked", it) }
+            .getOrDefault(false)
+        return VideoReadability(writtenBytes, readable)
     }
 
     /**
@@ -454,15 +504,15 @@ class SessionController internal constructor(
      * A file that Android cannot read is removed, since nothing can play it. With no frame
      * recorded the session is cancelled and nothing is kept. With frames recorded, the session
      * stays open as `FINALIZING` until its report is written and checked.
+     *
+     * [readability] is what [readabilityOf] found when it looked at the file, before the lock was
+     * taken: nothing here reads the video.
      */
-    private fun closeVideo(record: SessionRecord, result: RecordingResult, failure: String?) {
+    private fun closeVideo(record: SessionRecord, result: RecordingResult, failure: String?, reasonIfNeverStopped: StopReason, readability: VideoReadability) {
         // A file is closed once. A second report about it, from a path that lost the race, changes nothing.
         if (record.isVideoClosed) return
         val videoFile = store.videoFile(record.sessionId)
-        val writtenBytes = videoFile.takeIf { it.isFile }?.length() ?: 0L
-        val readable = result.frameCount > 0 && writtenBytes > 0L && runCatching { videoValidator(videoFile) }
-            .onFailure { Log.w(TAG, "The video file of session ${record.sessionId} could not be checked", it) }
-            .getOrDefault(false)
+        val readable = readability.readable
         val closed = record.copy(
             frameCount = result.frameCount,
             firstFramePtsUs = result.firstFramePtsUs,
@@ -471,11 +521,11 @@ class SessionController internal constructor(
             lastFrameUtcMs = result.lastFrameUtcMs,
             captureStoppedAtUtcMs = result.captureStoppedAtUtcMs ?: record.captureStoppedAtUtcMs,
             captureStoppedNanos = result.captureStoppedNanos ?: record.captureStoppedNanos,
-            videoSizeBytes = if (readable) writtenBytes else 0L,
+            videoSizeBytes = if (readable) readability.writtenBytes else 0L,
             videoClosed = true,
         )
         val ended = when {
-            failure != null -> closed.copy(stopReason = closed.stopReason ?: StopReason.ERROR, detail = failure)
+            failure != null -> closed.copy(stopReason = closed.stopReason ?: reasonIfNeverStopped, detail = failure)
             !readable && result.frameCount > 0 -> closed.copy(detail = UNREADABLE_VIDEO_DETAIL)
             else -> closed
         }
@@ -488,8 +538,7 @@ class SessionController internal constructor(
             store.save(ended.copy(state = SessionState.FINALIZING, stopReason = ended.stopReason ?: StopReason.ERROR))
             // The report waits for the lines that are still on their way to Devin.
             reportBuilder.buildLater(ended.sessionId, reportDelayMs)
-            mainHandler.removeCallbacks(staleCheckRunnable)
-            mainHandler.postDelayed(staleCheckRunnable, FINALIZING_TIMEOUT_MS + reportDelayMs)
+            armStaleCheck()
         }
         notifyChanged()
     }
@@ -504,19 +553,63 @@ class SessionController internal constructor(
     }
 
     /**
-     * Ends a session as `READY` or `INCOMPLETE`, now that its report exists. `READY` means: the
-     * tester stopped it, its video is playable, nothing went wrong, and its report was written.
+     * Ends a session as `READY` or `INCOMPLETE`, now that a report describes it. `READY` means:
+     * the tester stopped it, its video is playable, nothing went wrong, and its report was
+     * written. A report that says something else about the session than Devin's record does not
+     * complete it.
+     *
+     * Returns the session as it ended, or `null` when nothing changed: the session was not waiting
+     * only for its report, its video is not closed, or no report on disk describes it. Running
+     * it again after the session ended changes nothing.
      */
     private fun completeSession(sessionId: String): SessionRecord? = synchronized(lock) {
         val record = store.load(sessionId) ?: return null
         // A report built again for a session that is already over changes nothing but the report.
         // The session is still `FINALIZING`, or it ended without its report and has been built since.
-        if (!record.waitsOnlyForReport || !record.isVideoClosed || reportBuilder.summary(sessionId) == null) return null
-        val asIntended = record.stopReason == StopReason.USER && record.frameCount > 0 && record.videoSizeBytes > 0 && record.detail == null
-        record.copy(state = if (asIntended) SessionState.READY else SessionState.INCOMPLETE, reportFailure = null).also {
+        if (!record.waitsOnlyForReport || !record.isVideoClosed || !reportDescribes(record)) return null
+        record.asEnded().also {
             store.save(it)
             mainHandler.removeCallbacks(staleCheckRunnable)
         }
+    }
+
+    /** Whether the report of [record] that is on disk describes it. Reads the report file. */
+    private fun reportDescribes(record: SessionRecord): Boolean = reportBuilder.describes(store.reportFile(record.sessionId), record)
+
+    /**
+     * Brings a session whose video is closed in line with its report. A report that describes the
+     * session completes it, as when the report was written but Devin was stopped before the
+     * session could be marked as ended. A report that only says another state of the session, as
+     * one written by an earlier Devin version while the session was still being finished, is
+     * brought in line with Devin's record first. A report that is missing is built: after the
+     * rest of the delivery window when the capture stopped a moment ago, as it would have without
+     * the interruption, and now otherwise. Running it again changes nothing.
+     */
+    private fun settleReportOf(sessionId: String) {
+        val record = store.load(sessionId) ?: return
+        if (record.state == SessionState.CANCELLED || !record.isVideoClosed) return
+        if (reportDescribes(record) || reportBuilder.alignReportWith(record)) {
+            completeSession(sessionId)
+        } else {
+            reportBuilder.buildLater(sessionId, remainingDeliveryWindowMs(record))
+            armStaleCheck()
+        }
+    }
+
+    /**
+     * How much of the time late lines are given is left for a session whose capture stopped when
+     * [record] says. Nothing is left when the capture stopped a long time ago, or when its moment
+     * is not known.
+     */
+    private fun remainingDeliveryWindowMs(record: SessionRecord): Long {
+        val stoppedAtUtcMs = record.captureStoppedAtUtcMs ?: return 0L
+        return (reportDelayMs - (System.currentTimeMillis() - stoppedAtUtcMs)).coerceIn(0L, reportDelayMs)
+    }
+
+    /** Checks again, in time, that no session stays in `FINALIZING` for good. */
+    private fun armStaleCheck() {
+        mainHandler.removeCallbacks(staleCheckRunnable)
+        mainHandler.postDelayed(staleCheckRunnable, FINALIZING_TIMEOUT_MS + reportDelayMs)
     }
 
     /** The report of a session could not be written. Called on the report thread. */
@@ -535,22 +628,43 @@ class SessionController internal constructor(
      * Called when Devin starts. A session that was active when the previous process ended
      * cannot continue: recording never resumes by itself. Its file is checked like any other,
      * and the session ends as incomplete, or cancelled when it had no frame, so the tester sees
-     * it and can remove it. A session whose video was closed but whose report never came gets
-     * its report now.
+     * it and can remove it.
+     *
+     * A session whose video was closed is brought in line with its report: it is completed when
+     * a report describes it, as when the report was written but Devin was stopped before the
+     * session could be marked as ended, and its report is built otherwise.
+     *
+     * What is to be done is decided at once. The files are read and written on another thread,
+     * since Devin calls this on its main thread when it starts; until a recording is closed it
+     * still counts as active, for the moment that takes.
      */
-    fun recoverInterruptedSessions() = synchronized(lock) {
-        sessions().forEach { record ->
-            when {
-                record.state == SessionState.PENDING_CONSENT ->
-                    // Android's prompt is gone with the previous process, so no answer can come.
-                    end(record, SessionState.CANCELLED, StopReason.EXPIRED, PROCESS_DEATH_DETAIL)
-                record.state.isActive && !record.isVideoClosed ->
-                    closeVideo(record.copy(stopReason = record.stopReason ?: StopReason.PROCESS_DEATH), RecordingResult.savedProgress(record), PROCESS_DEATH_DETAIL)
-                record.state != SessionState.CANCELLED && record.isVideoClosed && reportBuilder.summary(record.sessionId) == null ->
-                    // Its video is closed, so all that is missing is the report. The lines of the session arrived long ago, or never.
-                    reportBuilder.buildLater(record.sessionId, 0)
+    fun recoverInterruptedSessions() {
+        val unfinished = synchronized(lock) {
+            sessions().filter { record ->
+                when {
+                    record.state == SessionState.PENDING_CONSENT -> {
+                        // Android's prompt is gone with the previous process, so no answer can come.
+                        end(record, SessionState.CANCELLED, StopReason.EXPIRED, PROCESS_DEATH_DETAIL)
+                        false
+                    }
+                    // A cancelled session has nothing left to close or to report on.
+                    record.state != SessionState.CANCELLED -> true
+                    else -> false
+                }
             }
         }
+        unfinished.forEach { record ->
+            if (record.isVideoClosed) {
+                settleReportOffThisThread(record.sessionId)
+            } else {
+                closeFromSaved(record.sessionId, failure = PROCESS_DEATH_DETAIL, reasonIfNeverStopped = StopReason.PROCESS_DEATH)
+            }
+        }
+    }
+
+    /** Settles the report of a session on the thread that reads the files, then tells Devin's screens. */
+    private fun settleReportOffThisThread(sessionId: String) = fileExecutor.execute {
+        synchronized(lock) { settleReportOf(sessionId) }
         notifyChanged()
     }
 
@@ -576,9 +690,14 @@ class SessionController internal constructor(
                 val sinceUtcMs = record.captureStoppedAtUtcMs ?: record.stopRequestedAtUtcMs ?: record.requestedAtUtcMs
                 if (nowUtc - sinceUtcMs <= FINALIZING_TIMEOUT_MS) return@forEach
                 if (record.isVideoClosed) {
+                    // It ends now, so that it cannot block the next session. Its report is still
+                    // made, or the session completed by a report that was written but not counted,
+                    // on another thread: the session becomes ready when the report comes.
                     store.save(record.copy(state = SessionState.INCOMPLETE, reportFailure = REPORT_TIMEOUT_DETAIL))
+                    settleReportOffThisThread(record.sessionId)
                 } else {
-                    closeVideo(record, RecordingResult.savedProgress(record), RECORDER_TIMEOUT_DETAIL)
+                    // The recorder is gone, so nothing will report: the file is closed from what was saved, off this thread.
+                    closeFromSaved(record.sessionId, failure = RECORDER_TIMEOUT_DETAIL)
                 }
                 notifyChanged()
             }
@@ -619,6 +738,13 @@ class SessionController internal constructor(
     fun reportSummary(sessionId: String): SessionReportSummary? = reportBuilder.summary(sessionId)
 
     /**
+     * Whether the files a tester would share are all on disk: the report, the HAR and, when the
+     * session has a video, the video. Only an ended session has them. Whether they can be read is
+     * checked when the session is shared. Looks at the file system, so call off the main thread.
+     */
+    fun canShare(record: SessionRecord): Boolean = reportBuilder.hasFilesOf(record)
+
+    /**
      * Builds the missing report of a session that ended without one, because its build failed or
      * it ended while an earlier Devin was installed. This is an explicit request from Devin's
      * screen: the report of a session is otherwise built once, after the capture stopped and
@@ -630,8 +756,14 @@ class SessionController internal constructor(
         reportBuilder.buildNow(sessionId)
     }
 
-    /** One ZIP with the report and the video of [record], in Devin's cache folder. Call off the main thread. */
-    fun sharePackage(record: SessionRecord): File = reportBuilder.zip(record)
+    /**
+     * One ZIP with the report, the HAR and the video of [record], in Devin's cache folder. The
+     * files are checked first, so that a session is never shared without its report, its HAR or
+     * its video. Call off the main thread.
+     *
+     * @throws SessionExportException when the session cannot be shared; the message says which file is missing
+     */
+    fun sharePackage(record: SessionRecord): File = reportBuilder.export(record.sessionId)
 
     /** Shows, updates or removes Devin's "Record session" notification to match the settings. */
     fun updateStartNotification() {

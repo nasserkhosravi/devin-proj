@@ -5,6 +5,7 @@ import android.content.Intent
 import android.net.Uri
 import android.os.Build
 import android.provider.Settings
+import android.util.Log
 import android.widget.Toast
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
@@ -36,6 +37,8 @@ class SessionActivity : BaseActivity(), SessionController.Listener {
 
     private var sessions by mutableStateOf<List<SessionRecord>>(emptyList())
     private var summaries by mutableStateOf<Map<String, SessionReportSummary>>(emptyMap())
+    /** The ended sessions whose report, HAR and video are all on disk: the ones that can be shared. */
+    private var shareable by mutableStateOf<Set<String>>(emptySet())
     private var clients by mutableStateOf<List<String>>(emptyList())
     private var labels by mutableStateOf<Map<String, String>>(emptyMap())
     private var testClientId by mutableStateOf<String?>(null)
@@ -69,6 +72,7 @@ class SessionActivity : BaseActivity(), SessionController.Listener {
                 SessionScreen(
                     sessions = sessions,
                     summaries = summaries,
+                    shareable = shareable,
                     labels = labels,
                     testClientId = testClientId,
                     startNotificationEnabled = startNotificationEnabled,
@@ -130,11 +134,14 @@ class SessionActivity : BaseActivity(), SessionController.Listener {
             // built once, after the capture stopped, unless the tester asks for it again.
             val newSummaries = HashMap<String, SessionReportSummary>()
             newSessions.forEach { record -> controller.reportSummary(record.sessionId)?.let { newSummaries[record.sessionId] = it } }
+            // Share and Save are offered only for a session whose files are all still there.
+            val newShareable = newSessions.filterTo(HashSet()) { controller.canShare(it) }.mapTo(HashSet()) { it.sessionId }
             withContext(Dispatchers.Main) {
                 clients = clientPackages
                 labels = newLabels
                 sessions = newSessions
                 summaries = newSummaries
+                shareable = newShareable
                 // A session whose detail is open follows its changes, as when its report is built again.
                 detail = detail?.let { open -> newSessions.firstOrNull { it.sessionId == open.sessionId } }
                 pendingDetailId?.let { id -> newSessions.firstOrNull { it.sessionId == id } }?.let { record ->
@@ -200,7 +207,17 @@ class SessionActivity : BaseActivity(), SessionController.Listener {
     /** Hands one ZIP, with temporary read access, to the app the tester picks. */
     private fun share(record: SessionRecord) {
         launch(Dispatchers.IO) {
-            val zip = controller.sharePackage(record)
+            // The files of the session are checked before the ZIP is made: a session is not shared
+            // without its report, its HAR or its video. A missing file is named to the tester.
+            val zip = try {
+                controller.sharePackage(record)
+            } catch (exception: Exception) {
+                Log.e(TAG, "The session ${record.sessionId} could not be shared", exception)
+                withContext(Dispatchers.Main) {
+                    Toast.makeText(this@SessionActivity, exportFailure(exception), Toast.LENGTH_LONG).show()
+                }
+                return@launch
+            }
             withContext(Dispatchers.Main) {
                 val send = Intent(Intent.ACTION_SEND)
                     .setType("application/zip")
@@ -224,18 +241,28 @@ class SessionActivity : BaseActivity(), SessionController.Listener {
     private fun writePackageTo(record: SessionRecord, target: Uri) {
         saveTarget = null
         launch(Dispatchers.IO) {
-            val written = try {
-                contentResolver.openOutputStream(target, "wt")?.use { output ->
-                    controller.sharePackage(record).inputStream().use { it.copyTo(output) }
-                } != null
+            // The ZIP is made before the place the tester picked is touched, so that a session
+            // that cannot be shared leaves no empty file behind.
+            val failure = try {
+                val zip = controller.sharePackage(record)
+                val copied = contentResolver.openOutputStream(target, "wt")?.use { output ->
+                    zip.inputStream().use { it.copyTo(output) }
+                    true
+                } == true
+                if (copied) null else getString(R.string.session_report_save_failed)
             } catch (exception: Exception) {
-                false
+                Log.e(TAG, "The session ${record.sessionId} could not be saved", exception)
+                exportFailure(exception)
             }
-            if (!written) withContext(Dispatchers.Main) {
-                Toast.makeText(this@SessionActivity, R.string.session_report_save_failed, Toast.LENGTH_LONG).show()
+            if (failure != null) withContext(Dispatchers.Main) {
+                Toast.makeText(this@SessionActivity, failure, Toast.LENGTH_LONG).show()
             }
         }
     }
+
+    /** What the tester is told when the ZIP of a session could not be made: the reason, when it is known. */
+    private fun exportFailure(exception: Exception): String =
+        getString(R.string.session_report_export_failed, exception.message ?: exception.javaClass.simpleName)
 
     private fun requestNotifications() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
@@ -279,4 +306,8 @@ class SessionActivity : BaseActivity(), SessionController.Listener {
     }
 
     private fun sizeText(record: SessionRecord): String = android.text.format.Formatter.formatShortFileSize(this, record.videoSizeBytes)
+
+    private companion object {
+        const val TAG = "DevinSessionActivity"
+    }
 }

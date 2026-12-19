@@ -1,6 +1,7 @@
 package com.khosravi.devin.present.session
 
 import android.app.Application
+import android.os.Looper
 import androidx.test.core.app.ApplicationProvider
 import com.khosravi.devin.present.session.SessionContract.KEY_SESSION_ID
 import com.khosravi.devin.present.session.SessionContract.KEY_STATUS
@@ -29,7 +30,12 @@ import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
+import org.robolectric.Shadows.shadowOf
+import java.io.File
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import java.util.zip.ZipFile
 
 /**
  * How a session ends, from the moment its video is closed to its report.
@@ -452,6 +458,280 @@ class SessionCompletionTest {
         assertTrue(store.reportFile(sessionId).exists())
         // No recorder reported the moment the capture stopped, so the end of the window is an estimate.
         assertTrue(controller.reportSummary(sessionId)!!.stopIsEstimated)
+    }
+
+    // --- One end for the report and Devin's record ---
+
+    /** The `session` member of a report on disk, as a reader of the shared ZIP sees it. */
+    private fun reportSessionOf(file: File): JSONObject = JSONObject(file.readText()).getJSONObject("session")
+
+    @Test
+    fun `the report, Devin's record and the shared ZIP end in the same state and name the same session`() {
+        val sessionId = recording()
+        stopByTester(sessionId)
+
+        val ready = ended(sessionId)
+        assertEquals(SessionState.READY, ready.state)
+        val inReport = reportSessionOf(store.reportFile(sessionId))
+        assertEquals(ready.sessionId, inReport.getString("session_id"))
+        assertEquals(SessionState.READY.name, inReport.getString("state"))
+        assertEquals(ready.stopReason?.name, inReport.optString("stop_reason"))
+
+        ZipFile(controller.sharePackage(ready)).use { zip ->
+            assertEquals(setOf("network.har", "report.json", "screen.mp4"), zip.entries().asSequence().map { it.name }.toSet())
+            val inZip = JSONObject(zip.getInputStream(zip.getEntry("report.json")).readBytes().toString(Charsets.UTF_8)).getJSONObject("session")
+            assertEquals(ready.sessionId, inZip.getString("session_id"))
+            assertEquals(SessionState.READY.name, inZip.getString("state"))
+        }
+    }
+
+    @Test
+    fun `a session that did not end as the tester meant is incomplete in its report as well`() {
+        val sessionId = recording()
+        controller.videoFile(sessionId).writeBytes(ByteArray(64))
+        val now = System.currentTimeMillis()
+
+        controller.onRecordingFinished(
+            sessionId,
+            RecordingResult(30, 1_000_000L, 2_000_000L, now - 1_000L, now - 500L, now, System.nanoTime()),
+            "The encoder stopped",
+        )
+
+        val incomplete = ended(sessionId)
+        assertEquals(SessionState.INCOMPLETE, incomplete.state)
+        val inReport = reportSessionOf(store.reportFile(sessionId))
+        assertEquals(incomplete.sessionId, inReport.getString("session_id"))
+        assertEquals(SessionState.INCOMPLETE.name, inReport.getString("state"))
+    }
+
+    @Test
+    fun `a report that was published before Devin was stopped, with the end of the session unsaved, completes the session when Devin starts`() {
+        val sessionId = recording()
+        stopByTester(sessionId)
+        ended(sessionId)
+        // Devin was stopped between the publication of the report and the saving of the state:
+        // the record on disk is still the one of a session that is finalizing.
+        store.save(controller.session(sessionId)!!.copy(state = SessionState.FINALIZING))
+        val readsBefore = source.asks.size
+
+        // A new controller, as Devin has one in each of its processes.
+        newController()
+        controller.recoverInterruptedSessions()
+
+        val completed = await { controller.session(sessionId)?.takeIf { it.state == SessionState.READY } }
+        assertNull(completed.reportFailure)
+        // The report that exists is the one that was published: it is not made again.
+        assertEquals(readsBefore, source.asks.size)
+        // Recovery that runs again changes nothing.
+        controller.recoverInterruptedSessions()
+        Thread.sleep(200L)
+        assertEquals(SessionState.READY, controller.session(sessionId)!!.state)
+        assertEquals(readsBefore, source.asks.size)
+    }
+
+    @Test
+    fun `Devin's screens are told when the recovery completes a session`() {
+        val sessionId = recording()
+        stopByTester(sessionId)
+        ended(sessionId)
+        // Devin was stopped after its report was published and before the session was marked as ended.
+        store.save(controller.session(sessionId)!!.copy(state = SessionState.FINALIZING))
+        newController()
+        val statesSeen = ArrayList<SessionState>()
+        controller.addListener(object : SessionController.Listener {
+            override fun onSessionsChanged() {
+                controller.session(sessionId)?.let { statesSeen.add(it.state) }
+            }
+        })
+
+        controller.recoverInterruptedSessions()
+        await { controller.session(sessionId)?.takeIf { it.state.isOver } }
+        shadowOf(Looper.getMainLooper()).idle()
+
+        assertEquals(SessionState.READY, controller.session(sessionId)!!.state)
+        assertTrue("Devin's screens were not told that the session is ready", SessionState.READY in statesSeen)
+    }
+
+    @Test
+    fun `a session still finalizing and without its report gets it after the rest of the delivery window`() {
+        newController(reportDelayMs = 800L)
+        val sessionId = recording()
+        stopByTester(sessionId)
+        ended(sessionId)
+        // The report is missing, as when Devin was stopped while it was being written.
+        val stoppedAt = System.currentTimeMillis() - 500L
+        store.save(controller.session(sessionId)!!.copy(state = SessionState.FINALIZING, captureStoppedAtUtcMs = stoppedAt))
+        store.reportFile(sessionId).delete()
+        store.harFile(sessionId).delete()
+
+        val recoveredAt = System.nanoTime()
+        controller.recoverInterruptedSessions()
+        // The lines of the session have had 500 ms to arrive: only the rest of the window is waited for, not the whole of it again.
+        assertEquals(SessionState.FINALIZING, controller.session(sessionId)!!.state)
+        assertFalse(store.reportFile(sessionId).exists())
+        assertEquals(SessionState.READY, ended(sessionId).state)
+        val waitedMs = (System.nanoTime() - recoveredAt) / 1_000_000L
+        assertTrue("The report was made at once: the rest of the delivery window was not waited for", waitedMs >= 150L)
+    }
+
+    @Test
+    fun `a report of an earlier Devin version, which says the session is still finalizing, is brought in line with Devin's record`() {
+        val sessionId = recording()
+        val now = System.currentTimeMillis()
+        source.events = listOf(event(1, now - 10_000L))
+        stopByTester(sessionId)
+        val ready = ended(sessionId)
+        val contentBefore = JSONObject(store.reportFile(sessionId).readText()).getJSONArray("events").toString()
+        val asksBefore = source.asks.size
+        // An earlier version wrote the report while the session was still finalizing, and never corrected it.
+        val report = JSONObject(store.reportFile(sessionId).readText())
+        report.getJSONObject("session").put("state", SessionState.FINALIZING.name)
+        store.reportFile(sessionId).writeText(report.toString(2))
+
+        newController()
+        controller.recoverInterruptedSessions()
+
+        await { store.reportFile(sessionId).takeIf { reportSessionOf(it).getString("state") == SessionState.READY.name } }
+        assertEquals(ready.sessionId, reportSessionOf(store.reportFile(sessionId)).getString("session_id"))
+        assertEquals(SessionState.READY, controller.session(sessionId)!!.state)
+        // The report is corrected, not made again from the app's log, which may no longer hold the lines of the session.
+        assertEquals(contentBefore, JSONObject(store.reportFile(sessionId).readText()).getJSONArray("events").toString())
+        assertEquals(asksBefore, source.asks.size)
+    }
+
+    @Test
+    fun `a report that belongs to another session is built again`() {
+        val sessionId = recording()
+        stopByTester(sessionId)
+        ended(sessionId)
+        val asksBefore = source.asks.size
+        store.reportFile(sessionId).writeText(
+            JSONObject(store.reportFile(sessionId).readText()).also { it.getJSONObject("session").put("session_id", "another-session") }.toString(),
+        )
+
+        newController()
+        controller.recoverInterruptedSessions()
+
+        await { store.reportFile(sessionId).takeIf { reportSessionOf(it).getString("session_id") == sessionId } }
+        assertEquals(SessionState.READY.name, reportSessionOf(store.reportFile(sessionId)).getString("state"))
+        assertTrue("The report was not made again", source.asks.size > asksBefore)
+    }
+
+    // --- Sharing ---
+
+    @Test
+    fun `a session whose HAR is missing is not shared, and says which file is missing`() {
+        val sessionId = recording()
+        stopByTester(sessionId)
+        val ready = ended(sessionId)
+        store.harFile(sessionId).delete()
+
+        val failure = try {
+            controller.sharePackage(ready)
+            null
+        } catch (exception: IllegalStateException) {
+            exception
+        }
+        assertNotNull("A ZIP without the HAR was shared", failure)
+        assertTrue(failure!!.message!!, failure.message!!.contains("network.har"))
+    }
+
+    @Test
+    fun `a report that no longer matches its session is brought in line with it before the session is shared`() {
+        val sessionId = recording()
+        stopByTester(sessionId)
+        val ready = ended(sessionId)
+        val asksBefore = source.asks.size
+        val report = JSONObject(store.reportFile(sessionId).readText())
+        report.getJSONObject("session").put("state", SessionState.FINALIZING.name)
+        store.reportFile(sessionId).writeText(report.toString(2))
+
+        ZipFile(controller.sharePackage(ready)).use { zip ->
+            val inZip = JSONObject(zip.getInputStream(zip.getEntry("report.json")).readBytes().toString(Charsets.UTF_8)).getJSONObject("session")
+            assertEquals(ready.sessionId, inZip.getString("session_id"))
+            assertEquals(SessionState.READY.name, inZip.getString("state"))
+        }
+        assertEquals(SessionState.READY.name, reportSessionOf(store.reportFile(sessionId)).getString("state"))
+        // Corrected from Devin's record: the app's log is not read again.
+        assertEquals(asksBefore, source.asks.size)
+    }
+
+    @Test
+    fun `a session is offered for sharing only while its report, its HAR and its video are on disk`() {
+        val sessionId = recording()
+        stopByTester(sessionId)
+        val ready = ended(sessionId)
+        assertTrue(controller.canShare(ready))
+        assertTrue(controller.canShare(controller.session(sessionId)!!))
+
+        store.harFile(sessionId).delete()
+        assertFalse(controller.canShare(ready))
+
+        store.harFile(sessionId).writeText("{\"log\":{\"entries\":[]}}")
+        assertTrue(controller.canShare(ready))
+        controller.videoFile(sessionId).delete()
+        assertFalse(controller.canShare(ready))
+
+        // A session that is still being finished is not shared, however many of its files exist.
+        assertFalse(controller.canShare(ready.copy(state = SessionState.FINALIZING)))
+        assertFalse(controller.canShare(ready.copy(state = SessionState.CANCELLED)))
+    }
+
+    @Test
+    fun `a session that ended incomplete is shared with a report that says so`() {
+        val sessionId = recording()
+        controller.videoFile(sessionId).writeBytes(ByteArray(64))
+        val now = System.currentTimeMillis()
+        controller.onRecordingFinished(
+            sessionId,
+            RecordingResult(30, 1_000_000L, 2_000_000L, now - 1_000L, now - 500L, now, System.nanoTime()),
+            "The encoder stopped",
+        )
+        val incomplete = ended(sessionId)
+
+        ZipFile(controller.sharePackage(incomplete)).use { zip ->
+            assertEquals(setOf("network.har", "report.json", "screen.mp4"), zip.entries().asSequence().map { it.name }.toSet())
+            val inZip = JSONObject(zip.getInputStream(zip.getEntry("report.json")).readBytes().toString(Charsets.UTF_8)).getJSONObject("session")
+            assertEquals(SessionState.INCOMPLETE.name, inZip.getString("state"))
+        }
+    }
+
+    // --- Storage that answers slowly, or not at all ---
+
+    @Test
+    fun `a stop does not wait for the video file to be checked`() {
+        val checking = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        controller = SessionController(
+            app,
+            callerResolver = MappedCallers(app, CLIENT_UID to CLIENT),
+            // Checking the file takes as long as the test holds it, as a slow storage would.
+            videoValidator = { checking.countDown(); release.await(5, TimeUnit.SECONDS); true },
+            reportDelayMs = 0L,
+            reportLogSource = source,
+        )
+        val sessionId = recording()
+        controller.videoFile(sessionId).writeBytes(ByteArray(64))
+        val now = System.currentTimeMillis()
+        val closing = Executors.newSingleThreadExecutor().submit<Long> {
+            controller.onRecordingFinished(
+                sessionId,
+                RecordingResult(30, 1_000_000L, 2_000_000L, now - 1_000L, now - 500L, now, System.nanoTime()),
+                null,
+            )
+            System.nanoTime()
+        }
+        assertTrue("The video file was not checked", checking.await(5, TimeUnit.SECONDS))
+
+        val stopAt = System.nanoTime()
+        controller.requestStop(sessionId, StopReason.USER)
+        val stoppedAfterMs = (System.nanoTime() - stopAt) / 1_000_000L
+
+        assertTrue("Stop waited for the check of the video file: ${stoppedAfterMs} ms", stoppedAfterMs < 1_000L)
+        release.countDown()
+        closing.get(5, TimeUnit.SECONDS)
+        assertEquals(SessionState.READY, ended(sessionId).state)
+        assertEquals(1, recorder.stopRequests)
     }
 }
 

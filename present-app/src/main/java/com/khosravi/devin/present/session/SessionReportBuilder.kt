@@ -314,6 +314,8 @@ internal class SessionReportBuilder(
     private fun buildInBackground(sessionId: String) {
         try {
             val record = store.load(sessionId) ?: return
+            // A report is made only once the video is closed: it says how the session ended.
+            if (record.state == SessionState.CANCELLED || !record.isVideoClosed) return
             build(record)
             onBuilt(sessionId)
         } catch (exception: Exception) {
@@ -357,19 +359,94 @@ internal class SessionReportBuilder(
         writeAtomically(file, json.toString(2))
     }
 
-    /** Reads `report.json` and `network.har` into the session's folder. Call off the main thread. */
+    /**
+     * Reads `report.json` and `network.har` into the session's folder. The report describes the
+     * session as it ends, not as it is while its report is being made: [SessionRecord.asEnded]
+     * is written into it, and Devin's own record becomes the same when the report is in. Call
+     * off the main thread.
+     */
     @Synchronized
     fun build(record: SessionRecord): JSONObject {
-        val selection = select(record)
+        val ended = record.asEnded()
+        val selection = select(ended)
         val report = buildReport(selection).toString(2)
         val har = buildHar(selection).toString(2)
         publish(record.sessionId, report, har, selection.attempts.size)
         return JSONObject(report)
     }
 
-    /** Puts the report and the video of [record] in one ZIP in Devin's cache folder. Call off the main thread. */
+    /**
+     * One ZIP with the report, the HAR and, when the session has one, the video of the session, in
+     * Devin's cache folder. Only these files leave Devin.
+     *
+     * The files are checked before they are packed, so that a tester never shares a session whose
+     * report, HAR or video is missing or cannot be read. A report that is missing, or that is
+     * not a report of this session, is written again first; one that only says of the session a
+     * state other than the one it ended in, as a report written by an earlier Devin version while
+     * the session was still being finished, is brought in line with Devin's record by
+     * [alignReportWith]. A session that ended incomplete is shared as such: its report says so.
+     *
+     * Call off the main thread.
+     *
+     * @throws SessionExportException when the session cannot be shared; the message says which file is missing
+     */
+    fun export(sessionId: String): File {
+        val stored = store.load(sessionId) ?: throw SessionExportException("The session is no longer stored.")
+        if (stored.state.isActive || stored.state == SessionState.CANCELLED) throw SessionExportException("The session has not ended.")
+        if (!stored.isVideoClosed) throw SessionExportException("The video of the session was not closed.")
+        if (!describes(store.reportFile(sessionId), stored) && !alignReportWith(stored)) {
+            try {
+                // Devin's record is brought in line with the new report before the ZIP is made from it.
+                synchronized(this) { build(stored) }
+            } catch (exception: Exception) {
+                Log.e(TAG, "The report of session $sessionId could not be written again for sharing", exception)
+                throw SessionExportException("$REPORT_FILE is missing or does not describe this session, and could not be written again: ${exception.message}")
+            }
+            onBuilt(sessionId)
+        }
+        val current = store.load(sessionId) ?: stored
+        checkFilesOf(current)
+        return zip(current)
+    }
+
+    /**
+     * Brings the report that is on disk in line with [record], without reading the client's log
+     * again: the report's `session` member is replaced by the record as it ends. A report written
+     * by an earlier Devin version, while its session was still being finished, is made to agree
+     * with Devin's record this way, whatever has become of the log rows since.
+     *
+     * Returns whether the report was rewritten. A report that already describes the session, that
+     * is missing or cannot be read, or that is not a report of this session, is left as it is.
+     */
     @Synchronized
-    fun zip(record: SessionRecord): File {
+    fun alignReportWith(record: SessionRecord): Boolean {
+        val file = store.reportFile(record.sessionId)
+        val report = file.takeIf { it.isFile }?.let(::readReport) ?: return false
+        val session = report.optJSONObject("session") ?: return false
+        if (session.optString("session_id") != record.sessionId) return false
+        val ended = record.asEnded()
+        if (session.optString("state") == ended.state.name) return false
+        report.put("session", ended.toJson())
+        writeAtomically(file, report.toString(2))
+        return true
+    }
+
+    /**
+     * Whether the files a tester would share are on disk: the report, the HAR and, when the
+     * session has a video, the video. Only an ended session whose video is closed has them.
+     * Whether they can be read is checked when the session is shared. Looks at the file system
+     * only, so it is quick enough for Devin's screens.
+     */
+    fun hasFilesOf(record: SessionRecord): Boolean {
+        if (record.state.isActive || record.state == SessionState.CANCELLED || !record.isVideoClosed) return false
+        val sessionId = record.sessionId
+        val video = store.videoFile(sessionId)
+        return store.reportFile(sessionId).isFile && store.harFile(sessionId).isFile &&
+            (!record.hasVideo || video.isFile && video.length() > 0L)
+    }
+
+    @Synchronized
+    private fun zip(record: SessionRecord): File {
         val zipFile = context.tmpFileForCache(zipFileName(record.sessionId))
         // Only these three files leave Devin: nothing else of the session's folder is shared.
         val wanted = if (record.hasVideo) ZIP_CONTENT + VIDEO_FILE else ZIP_CONTENT
@@ -386,11 +463,59 @@ internal class SessionReportBuilder(
         return zipFile
     }
 
+    /**
+     * Whether the files a tester would share are all there and can be read: the report, which
+     * must describe the session as Devin's record does; the HAR; and the video, when the session
+     * has one. The report's own list of the session's files must say the same.
+     */
+    private fun checkFilesOf(record: SessionRecord) {
+        val sessionId = record.sessionId
+        val reportFile = store.reportFile(sessionId)
+        val report = reportFile.takeIf { it.isFile }?.let(::readReport) ?: throw SessionExportException("$REPORT_FILE is missing or cannot be read.")
+        if (!describes(report, record)) throw SessionExportException("$REPORT_FILE does not describe this session.")
+        val harFile = store.harFile(sessionId)
+        val harReadable = harFile.takeIf { it.isFile }?.let { file ->
+            try {
+                JSONObject(file.readText()).optJSONObject("log")?.optJSONArray("entries") != null
+            } catch (exception: Exception) {
+                false
+            }
+        } == true
+        if (!harReadable) throw SessionExportException("$HAR_FILE is missing or cannot be read.")
+        val videoFile = store.videoFile(sessionId)
+        val videoPresent = videoFile.takeIf { it.isFile }?.length()?.let { it > 0L } == true
+        if (record.hasVideo && !videoPresent) throw SessionExportException("$VIDEO_FILE is missing.")
+        val listsVideo = report.optJSONObject("files")?.opt("video") == VIDEO_FILE
+        if (listsVideo != record.hasVideo) throw SessionExportException("$REPORT_FILE lists other files than the session has.")
+    }
+
+    private fun readReport(file: File): JSONObject? = try {
+        JSONObject(file.readText())
+    } catch (exception: Exception) {
+        Log.w(TAG, "The report ${file.path} cannot be read", exception)
+        null
+    }
+
+    /**
+     * Whether the report in [file] describes [record]: it names the session, and says of it the
+     * state in which it ends. A report that is missing or cannot be read describes nothing.
+     */
+    fun describes(file: File, record: SessionRecord): Boolean {
+        val session = file.takeIf { it.isFile }?.let(::readReport)?.optJSONObject("session") ?: return false
+        return session.optString("session_id") == record.sessionId && session.optString("state") == record.asEnded().state.name
+    }
+
+    private fun describes(report: JSONObject, record: SessionRecord): Boolean {
+        val session = report.optJSONObject("session") ?: return false
+        return session.optString("session_id") == record.sessionId && session.optString("state") == record.asEnded().state.name
+    }
+
     /** Removes the shared copy of a session's report from the cache folder. */
     fun deleteSharedCopy(sessionId: String) {
         context.tmpFileForCache(zipFileName(sessionId)).delete()
     }
 
+    /** What the report of [sessionId] holds, or `null` when it has not been written or cannot be read. */
     fun summary(sessionId: String): SessionReportSummary? = SessionReportSummary.read(store.reportFile(sessionId))
 
     // --- Selection ---
@@ -1066,6 +1191,9 @@ internal class SessionReportBuilder(
 }
 
 /** What Devin's screen shows of a report before the tester shares it. */
+/** A session cannot be shared: a file of it is missing or cannot be read. [message] names the file. */
+class SessionExportException(message: String) : IllegalStateException(message)
+
 data class SessionReportSummary(
     /** S, the first frame. */
     val windowStartUtcMs: Long,

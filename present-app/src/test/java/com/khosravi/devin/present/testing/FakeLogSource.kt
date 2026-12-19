@@ -71,9 +71,13 @@ internal class FakeLogSource : SessionLogSource {
         return rowsOfOtherClients
     }
 
-    /** Waits while a test holds the store. A test lets go in time; going on is the same as answering. */
+    /**
+     * Waits while a test holds the store. A test lets go in time; going on is the same as
+     * answering. The bound only keeps a test that forgets to let go from hanging the build: it
+     * is far longer than any test, so that a machine under load cannot let go by waiting.
+     */
     private fun holdUntilReleased() {
-        heldBy?.await(10, TimeUnit.SECONDS)
+        heldBy?.await(60, TimeUnit.SECONDS)
     }
 }
 

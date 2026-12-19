@@ -129,6 +129,19 @@ data class SessionRecord(
     val isVideoClosed: Boolean
         get() = videoClosed || (state != SessionState.CANCELLED && frameCount > 0 && (state == SessionState.READY || state == SessionState.INCOMPLETE))
 
+    /**
+     * The session as it ends, now that its report exists. `READY` means that the tester stopped
+     * it, that frames were recorded, that its video can be played and that nothing went wrong;
+     * anything else ends as `INCOMPLETE`.
+     *
+     * The report is written with this record, and Devin's own record becomes it, so that the two
+     * never disagree about how the session ended.
+     */
+    fun asEnded(): SessionRecord {
+        val asIntended = stopReason == StopReason.USER && frameCount > 0 && videoSizeBytes > 0 && detail == null
+        return copy(state = if (asIntended) SessionState.READY else SessionState.INCOMPLETE, reportFailure = null)
+    }
+
     /** Video length as written in the file, from the first to the last frame. */
     val videoDurationMs: Long?
         get() = if (firstFramePtsUs != null && lastFramePtsUs != null) (lastFramePtsUs - firstFramePtsUs) / 1_000 else null

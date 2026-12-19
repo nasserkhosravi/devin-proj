@@ -56,6 +56,8 @@ private val MIN_ROW_HEIGHT = 48.dp
 fun SessionScreen(
     sessions: List<SessionRecord>,
     summaries: Map<String, SessionReportSummary>,
+    /** The sessions whose report, HAR and video are all on disk, so that they can be shared. */
+    shareable: Set<String>,
     labels: Map<String, String>,
     testClientId: String?,
     startNotificationEnabled: Boolean,
@@ -172,6 +174,7 @@ fun SessionScreen(
         SessionDetailDialog(
             record = detail,
             report = summaries[detail.sessionId],
+            canShare = detail.sessionId in shareable,
             appLabel = labels[detail.clientPackage] ?: detail.clientPackage,
             timeText = timeText,
             durationText = durationText,
@@ -391,6 +394,7 @@ private fun ClientPickerDialog(
 private fun SessionDetailDialog(
     record: SessionRecord,
     report: SessionReportSummary?,
+    canShare: Boolean,
     appLabel: String,
     timeText: (Long) -> String,
     durationText: (SessionRecord) -> String,
@@ -423,6 +427,8 @@ private fun SessionDetailDialog(
                 // A cancelled session has no report: nothing of it was recorded.
                 if (report != null) {
                     ReportSection(record, report, timeText)
+                    // A report without its HAR or its video on disk cannot be shared.
+                    if (!canShare) Summary(stringResource(R.string.session_report_missing_files))
                 } else if (record.state == SessionState.FINALIZING || record.state == SessionState.RECORDING) {
                     // The report is built once the capture stopped and the last lines arrived. Opening this
                     // screen does not make it build sooner.
@@ -437,8 +443,9 @@ private fun SessionDetailDialog(
         },
         confirmButton = {
             Row {
-                // Only an ended session with a report can be shared: an active one is still being written.
-                if (report != null) {
+                // Only an ended session whose report, HAR and video are all on disk can be shared:
+                // an active one is still being written, and one without its files has nothing to share.
+                if (report != null && canShare) {
                     TextButton(onClick = onShareClick) { Text(stringResource(R.string.session_action_share)) }
                     TextButton(onClick = onSaveClick) { Text(stringResource(R.string.session_action_save)) }
                 }

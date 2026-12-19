@@ -304,14 +304,18 @@ class SessionReportTest {
             store.sessionDir(ID).listFiles()!!.map { it.name }.toSet(),
         )
 
-        ZipFile(builder.zip(session)).use { zip ->
+        ZipFile(builder.export(ID)).use { zip ->
             assertEquals(listOf("network.har", "report.json", "screen.mp4"), zip.entryNames())
             val summary = SessionReportSummary.parse(JSONObject(zip.readText("report.json")))
             assertEquals(builder.summary(ID), summary)
         }
 
-        // A session without a playable video shares only the report and the HAR.
-        ZipFile(builder.zip(session.copy(videoSizeBytes = 0L))).use { zip ->
+        // A session without a playable video shares only the report and the HAR. Its report,
+        // which lists the files of the session, is the one of that session.
+        val withoutVideo = session.copy(videoSizeBytes = 0L)
+        store.save(withoutVideo)
+        builder.build(withoutVideo)
+        ZipFile(builder.export(ID)).use { zip ->
             assertEquals(listOf("network.har", "report.json"), zip.entryNames())
         }
     }

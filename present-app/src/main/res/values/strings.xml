@@ -302,6 +302,8 @@
     <string name="session_report_share_title">Share the QA session report</string>
     <string name="session_report_no_share_target">No app can receive the report. Save a copy instead.</string>
     <string name="session_report_save_failed">The report could not be saved</string>
+    <string name="session_report_export_failed">The session could not be packaged: %1$s</string>
+    <string name="session_report_missing_files">This session cannot be shared: its network log or its video is missing from Devin.</string>
     <string name="session_report_pending">no response yet</string>
     <string name="session_report_network_error">network error</string>
 
