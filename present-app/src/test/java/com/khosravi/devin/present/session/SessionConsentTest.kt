@@ -164,6 +164,75 @@ class SessionConsentTest {
         assertEquals(taken, record(sessionId))
     }
 
+    // --- A request that reaches a screen left open ---
+
+    /** A second request, accepted while no session is active, and the id of its session. */
+    private fun secondShakeRequest(requestId: String): String =
+        controller.startFromRequest(SessionRequestFixture.request(requestId = requestId), CLIENT_UID)
+            .getString(KEY_SESSION_ID)!!
+
+    @Test
+    fun `a new request that reaches a screen left open is asked for by a new screen`() {
+        val first = startShakeSession()
+        val screen = openRequestScreen(REQUEST_ID)
+        assertNotNull(shadowOf(screen.get()).nextStartedActivityForResult)
+        // Android's prompt is the last activity this screen started.
+        assertNotNull(shadowOf(screen.get()).nextStartedActivity)
+        // Android's prompt of the first session was closed while this screen stayed in the background:
+        // its answer reaches the screen only when it comes to the front, or never. The first session
+        // ended meanwhile, so Devin accepts a new request, and Android hands it to the open screen.
+        controller.onConsentDenied(first, declined = false)
+        val secondId = "0c9b8a7d-6e5f-4321-9fed-cba987654321"
+        val second = secondShakeRequest(secondId)
+
+        screen.newIntent(Intent(app, SessionRequestActivity::class.java).putExtra(KEY_REQUEST_ID, secondId))
+
+        // The open screen steps aside for a new one, which asks for the new session.
+        assertTrue("The screen of the ended session stayed open", screen.get().isFinishing)
+        val reopened = shadowOf(screen.get()).nextStartedActivity
+        assertNotNull("No new screen was opened for the request", reopened)
+        assertEquals(SessionRequestActivity::class.java.name, reopened!!.component!!.className)
+        assertEquals(secondId, reopened.getStringExtra(KEY_REQUEST_ID))
+        assertEquals(SessionState.PENDING_CONSENT, record(second).state)
+        assertNull("The screen that stepped aside asked for the new session", record(second).consentShownAtUtcMs)
+
+        val fresh = Robolectric.buildActivity(SessionRequestActivity::class.java, reopened).setup()
+        assertNotNull("The new screen opened no prompt", shadowOf(fresh.get()).nextStartedActivityForResult)
+        assertEquals(second, controller.activeSession()!!.sessionId)
+    }
+
+    @Test
+    fun `the answer of the old prompt that reaches the screen which stepped aside ends nothing`() {
+        val first = startShakeSession()
+        val screen = openRequestScreen(REQUEST_ID)
+        val prompt = shadowOf(screen.get()).nextStartedActivityForResult!!
+        controller.onConsentDenied(first, declined = false)
+        val second = secondShakeRequest("0c9b8a7d-6e5f-4321-9fed-cba987654321")
+
+        screen.newIntent(Intent(app, SessionRequestActivity::class.java).putExtra(KEY_REQUEST_ID, "0c9b8a7d-6e5f-4321-9fed-cba987654321"))
+        // The answer of the first prompt arrives when the old screen comes to the front, after the new one took over.
+        answer(screen.get(), prompt, Activity.RESULT_CANCELED, null)
+
+        assertEquals(SessionState.PENDING_CONSENT, record(second).state)
+        assertNull("The old screen asked for a recording service", shadowOf(app).nextStartedService)
+    }
+
+    @Test
+    fun `a screen whose session still waits for consent keeps it`() {
+        val sessionId = startShakeSession()
+        val screen = openRequestScreen(REQUEST_ID)
+        assertNotNull(shadowOf(screen.get()).nextStartedActivityForResult)
+        assertNotNull(shadowOf(screen.get()).nextStartedActivity)
+
+        // The request is sent again, or the screen is opened once more from its task.
+        screen.newIntent(Intent(app, SessionRequestActivity::class.java).putExtra(KEY_REQUEST_ID, REQUEST_ID))
+
+        assertFalse(screen.get().isFinishing)
+        assertNull("A second prompt was opened", shadowOf(screen.get()).nextStartedActivityForResult)
+        assertNull("A second screen was opened", shadowOf(screen.get()).nextStartedActivity)
+        assertEquals(SessionState.PENDING_CONSENT, record(sessionId).state)
+    }
+
     @Test
     fun `a screen left while the prompt is open gives the same answer as one that stayed`() {
         val sessionId = startShakeSession()

@@ -136,6 +136,25 @@ abstract class SessionConsentActivity : BaseActivity() {
         super.onSaveInstanceState(outState)
     }
 
+    /**
+     * Android brings back a screen of its task that is still open instead of opening another one,
+     * and hands it what it was opened with a second time. Such a screen is left over when Android's
+     * prompt of its session closed while the app under test was in front of it: the answer of the
+     * prompt reaches the screen only when it comes to the front again, or never, and its session
+     * ended meanwhile. A new request is then accepted, and it must not be lost with the old screen.
+     *
+     * A screen whose session ended steps aside: it ends, and opens a new screen for what arrived,
+     * so that the answer of the old prompt, which may still be on its way, cannot end the session of
+     * the new request. A screen whose session still waits for consent keeps it: no request is new
+     * while that session is active, and it opens no second prompt.
+     */
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        if (record?.let { controller.session(it.sessionId) }?.state == SessionState.PENDING_CONSENT) return
+        finish()
+        startActivity(intent)
+    }
+
     private fun askForConsent() {
         val current = record ?: return finish()
         try {
