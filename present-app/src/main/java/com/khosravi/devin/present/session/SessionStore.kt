@@ -8,23 +8,24 @@ import java.io.File
  * its video. The Devin log database is not used, so the writer library stays unchanged.
  *
  * All methods are synchronized: the provider, the recording service and the screens reach
- * the store from different threads.
+ * the store from different threads. The class and its methods are open so that a test can pass
+ * a store that refuses a write, as one on a full storage does.
  */
-class SessionStore(private val rootDir: File) {
+open class SessionStore(private val rootDir: File) {
 
-    fun sessionDir(sessionId: String): File = File(rootDir, sessionId)
+    open fun sessionDir(sessionId: String): File = File(rootDir, sessionId)
 
-    fun videoFile(sessionId: String): File = File(sessionDir(sessionId), VIDEO_FILE_NAME)
+    open fun videoFile(sessionId: String): File = File(sessionDir(sessionId), VIDEO_FILE_NAME)
 
-    fun reportFile(sessionId: String): File = File(sessionDir(sessionId), REPORT_FILE_NAME)
+    open fun reportFile(sessionId: String): File = File(sessionDir(sessionId), REPORT_FILE_NAME)
 
-    fun harFile(sessionId: String): File = File(sessionDir(sessionId), HAR_FILE_NAME)
+    open fun harFile(sessionId: String): File = File(sessionDir(sessionId), HAR_FILE_NAME)
 
     /** Notes of the requests that were open when the first frame was written. It stays in Devin and is not shared. */
-    fun startSnapshotFile(sessionId: String): File = File(sessionDir(sessionId), START_SNAPSHOT_FILE_NAME)
+    open fun startSnapshotFile(sessionId: String): File = File(sessionDir(sessionId), START_SNAPSHOT_FILE_NAME)
 
     @Synchronized
-    fun save(record: SessionRecord) {
+    open fun save(record: SessionRecord) {
         val dir = sessionDir(record.sessionId)
         if (!dir.exists() && !dir.mkdirs()) {
             throw IllegalStateException("Cannot create session folder ${dir.path}")
@@ -40,7 +41,7 @@ class SessionStore(private val rootDir: File) {
     }
 
     @Synchronized
-    fun load(sessionId: String): SessionRecord? {
+    open fun load(sessionId: String): SessionRecord? {
         val file = File(sessionDir(sessionId), RECORD_FILE_NAME)
         if (!file.exists()) return null
         return try {
@@ -52,25 +53,25 @@ class SessionStore(private val rootDir: File) {
 
     /** Every session that has a record, newest request first. */
     @Synchronized
-    fun loadAll(): List<SessionRecord> =
+    open fun loadAll(): List<SessionRecord> =
         rootDir.listFiles { file -> file.isDirectory }.orEmpty()
             .mapNotNull { directory -> load(directory.name) }
             .sortedByDescending { it.requestedAtUtcMs }
 
     /** Deletes the record, the video and every other file of the session. */
     @Synchronized
-    fun delete(sessionId: String) {
+    open fun delete(sessionId: String) {
         sessionDir(sessionId).deleteRecursively()
     }
 
     /** Deletes the video only: a session that recorded no frame keeps its record but has nothing to share. */
     @Synchronized
-    fun deleteVideo(sessionId: String) {
+    open fun deleteVideo(sessionId: String) {
         videoFile(sessionId).delete()
     }
 
     @Synchronized
-    fun videoSizeBytes(sessionId: String): Long = videoFile(sessionId).takeIf { it.exists() }?.length() ?: 0L
+    open fun videoSizeBytes(sessionId: String): Long = videoFile(sessionId).takeIf { it.exists() }?.length() ?: 0L
 
     private companion object {
         private const val RECORD_FILE_NAME = "session.json"

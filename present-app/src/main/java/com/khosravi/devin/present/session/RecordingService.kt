@@ -101,12 +101,13 @@ class RecordingService : Service() {
             return START_NOT_STICKY
         }
 
-        val newRecorder = ScreenRecorder(
+        val newRecorder = screenRecorderOf(
             service = this,
             controller = controller,
             videoFile = controller.videoFile(sessionId),
             projection = projection,
             record = record,
+            onEnded = ::onRecordingEnded,
         )
         recorder = newRecorder
         activeSessionId = sessionId

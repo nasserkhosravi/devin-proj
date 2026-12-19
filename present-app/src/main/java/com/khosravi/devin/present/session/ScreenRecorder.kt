@@ -1,25 +1,15 @@
 package com.khosravi.devin.present.session
 
-import android.hardware.display.DisplayManager
-import android.hardware.display.VirtualDisplay
 import android.media.MediaCodec
-import android.media.MediaCodecInfo
-import android.media.MediaFormat
-import android.media.MediaMuxer
-import android.media.projection.MediaProjection
 import android.os.Handler
 import android.os.HandlerThread
 import android.os.SystemClock
 import android.util.Log
-import android.view.Display
-import android.view.Surface
 import java.io.File
-import kotlin.math.max
-import kotlin.math.min
-import kotlin.math.roundToInt
 
 /**
- * Encodes what the projection shows into an MP4 file, without sound.
+ * Encodes what the projection shows into an MP4 file, without sound. Android does the encoding
+ * through [capture]; this class decides when the stream ends and what to tell the controller.
  *
  * All work runs on one dedicated thread: the encoder's output is polled there, and Android's
  * projection callbacks arrive there too. A stop request only marks the end of the stream. The
@@ -29,25 +19,21 @@ import kotlin.math.roundToInt
  * frame with the moment the screen compositor handed it over, on the monotonic clock that
  * [SessionRecord.recordingStartedNanos] also uses.
  */
-class ScreenRecorder(
-    private val service: RecordingService,
+internal class ScreenRecorder(
     private val controller: SessionController,
-    private val videoFile: File,
-    private val projection: MediaProjection,
     private val record: SessionRecord,
-) : MediaProjection.Callback(), SessionRecorder {
+    private val capture: ScreenCapture,
+    /** Called on the recorder thread once the video file is closed and the controller was told. */
+    private val onEnded: () -> Unit,
+) : SessionRecorder {
 
     override val sessionId: String = record.sessionId
 
     private val thread = HandlerThread("DevinScreenRecorder").also { it.start() }
     private val handler = Handler(thread.looper)
 
-    private var codec: MediaCodec? = null
-    private var muxer: MediaMuxer? = null
-    private var virtualDisplay: VirtualDisplay? = null
-    private var inputSurface: Surface? = null
     private var trackIndex = -1
-    private var muxerStarted = false
+    private var fileStarted = false
 
     private var frameCount = 0
     private var firstFramePtsUs: Long? = null
@@ -64,8 +50,11 @@ class ScreenRecorder(
 
     fun start() = handler.post {
         try {
-            startRecording()
+            capture.start(handler)
+            lastProgressSaveAt = SystemClock.elapsedRealtime()
+            handler.post(::drain)
         } catch (exception: Exception) {
+            // Whatever was started is released, and the session ends with the reason.
             Log.e(TAG, "The recording could not start", exception)
             finish("The recording could not start: ${exception.message}")
         }
@@ -78,10 +67,12 @@ class ScreenRecorder(
             endOfStreamSignaled = true
             endOfStreamDeadline = SystemClock.elapsedRealtime() + END_OF_STREAM_TIMEOUT_MS
             try {
-                codec?.signalEndOfInputStream()
+                capture.signalEndOfStream()
             } catch (exception: Exception) {
+                // The encoder will not write the last frame, so the recording is not the one the
+                // tester asked for: the file is closed with what it holds, and the session says so.
                 Log.w(TAG, "The encoder did not take the end of the stream", exception)
-                finish(null)
+                finish("The encoder did not take the end of the stream: ${exception.message}")
             }
         }
     }
@@ -89,61 +80,27 @@ class ScreenRecorder(
     /** The service is going away: close the file now, as incomplete. */
     fun shutdown() = handler.post { if (!finished) finish(SERVICE_ENDED) }
 
-    private fun startRecording() {
-        projection.registerCallback(this, handler)
-        val (width, height) = outputSize()
-        val format = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, width, height).apply {
-            setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
-            setInteger(MediaFormat.KEY_BIT_RATE, bitRate(width, height))
-            setInteger(MediaFormat.KEY_FRAME_RATE, FRAME_RATE)
-            setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, KEY_FRAME_INTERVAL_SECONDS)
-        }
-        val newCodec = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
-        codec = newCodec
-        newCodec.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
-        val surface = newCodec.createInputSurface() ?: throw IllegalStateException("The encoder gave no input surface")
-        inputSurface = surface
-        newCodec.start()
-        val newMuxer = MediaMuxer(videoFile.path, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
-        muxer = newMuxer
-        virtualDisplay = projection.createVirtualDisplay(
-            "DevinSession",
-            width,
-            height,
-            service.resources.displayMetrics.densityDpi,
-            DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
-            surface,
-            null,
-            handler,
-        )
-        lastProgressSaveAt = SystemClock.elapsedRealtime()
-        handler.post(::drain)
-    }
-
     /** Writes what the encoder has produced so far, then asks to be run again. */
     private fun drain() {
         if (finished) return
-        val currentCodec = codec ?: return finish(null)
-        val currentMuxer = muxer ?: return finish(null)
         val bufferInfo = MediaCodec.BufferInfo()
         try {
             // A short wait keeps the thread free for a stop request; a longer one once the end nears.
-            val index = currentCodec.dequeueOutputBuffer(bufferInfo, if (endOfStreamSignaled) 20_000L else 100_000L)
+            val index = capture.dequeueOutput(bufferInfo, if (endOfStreamSignaled) 20_000L else 100_000L)
             when {
                 index == MediaCodec.INFO_TRY_AGAIN_LATER -> Unit
                 index == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
-                    trackIndex = currentMuxer.addTrack(currentCodec.outputFormat)
-                    currentMuxer.start()
-                    muxerStarted = true
+                    trackIndex = capture.startFile(capture.outputFormat())
+                    fileStarted = true
                 }
                 index >= 0 -> {
-                    val buffer = currentCodec.getOutputBuffer(index)
                     // The codec configuration is already in the track; it is not a frame.
                     if (bufferInfo.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG != 0) bufferInfo.size = 0
-                    if (buffer != null && bufferInfo.size > 0 && muxerStarted) {
-                        buffer.position(bufferInfo.offset)
-                        buffer.limit(bufferInfo.offset + bufferInfo.size)
-                        currentMuxer.writeSampleData(trackIndex, buffer, bufferInfo)
+                    // A frame that comes before the file is started has no track to go to.
+                    val hasFrame = fileStarted && bufferInfo.size > 0
+                    val written = hasFrame && capture.writeSample(trackIndex, index, bufferInfo)
+                    if (!hasFrame) capture.releaseOutput(index)
+                    if (written) {
                         val nowUtc = System.currentTimeMillis()
                         if (firstFramePtsUs == null) {
                             firstFramePtsUs = bufferInfo.presentationTimeUs
@@ -153,11 +110,11 @@ class ScreenRecorder(
                         lastFrameUtcMs = nowUtc
                         frameCount++
                     }
-                    currentCodec.releaseOutputBuffer(index, false)
                     if (bufferInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0) return finish(null)
                 }
             }
         } catch (exception: Exception) {
+            // The encoder or the file failed. What was written is closed and kept, and the session says what went wrong.
             Log.e(TAG, "The recording stopped with an error", exception)
             return finish("The recording stopped with an error: ${exception.message}")
         }
@@ -197,28 +154,26 @@ class ScreenRecorder(
     }
 
     /**
-     * Releases everything in the reverse order of creation, then hands the result to the controller.
+     * Ends the capture, closes the file and hands the result to the controller. It runs once,
+     * whichever path asks for it first: a stop, an error, or the service going away.
+     *
      * The capture stops here: this moment is E, and it closes the report window of the session.
+     * A file that was started is closed, so that what was written of it plays; when that fails,
+     * the recording is reported as failed, since a file without its index does not play.
      */
     private fun finish(failure: String?) {
         if (finished) return
         finished = true
-        // Nothing of the screen reaches the encoder after the virtual display is released.
         val captureStoppedAtUtcMs = System.currentTimeMillis()
         val captureStoppedNanos = System.nanoTime()
-        // Each release is attempted on its own, since one failure must not leave the rest unreleased.
-        runCatching { virtualDisplay?.release() }.onFailure { Log.w(TAG, "The virtual display was not released", it) }
-        runCatching { projection.unregisterCallback(this) }
-        runCatching { projection.stop() }
-        runCatching { codec?.stop() }.onFailure { Log.w(TAG, "The encoder did not stop", it) }
-        runCatching { codec?.release() }.onFailure { Log.w(TAG, "The encoder was not released", it) }
-        runCatching { inputSurface?.release() }.onFailure { Log.w(TAG, "The encoder surface was not released", it) }
-        // Stopping the muxer writes the file's index. Without it the file does not play, so a
-        // failure here is reported with the recording instead of only logged.
-        val fileFailure = runCatching { if (muxerStarted) muxer?.stop() }.exceptionOrNull()
-        if (fileFailure != null) Log.e(TAG, "The video file was not closed", fileFailure)
-        runCatching { muxer?.release() }.onFailure { Log.w(TAG, "The muxer was not released", it) }
-
+        capture.stopCapture()
+        val fileFailure = if (fileStarted) {
+            runCatching { capture.closeFile() }
+                .onFailure { Log.e(TAG, "The video file was not closed", it) }
+                .exceptionOrNull()
+        } else {
+            null
+        }
         val result = RecordingResult(
             frameCount,
             firstFramePtsUs,
@@ -232,50 +187,31 @@ class ScreenRecorder(
         controller.onRecordingFinished(sessionId, result, failure ?: fileFailure?.let { "The video file was not closed, so it cannot play: ${it.message}" })
         controller.onRecordingNotificationCancelled()
         thread.quitSafely()
-        service.onRecordingEnded()
+        onEnded()
     }
-
-    // Android's projection callbacks, on the recorder thread.
-
-    override fun onStop() {
-        // The system ended the capture: the tester used its "Stop sharing" control, or Android revoked it.
-        controller.requestStop(sessionId, StopReason.SYSTEM_REVOKED)
-    }
-
-    /** The screen size in the video: the real display scaled down, with both sides a multiple of 16. */
-    private fun outputSize(): Pair<Int, Int> {
-        val display = service.getSystemService(DisplayManager::class.java)
-            .getDisplay(Display.DEFAULT_DISPLAY)
-        val width = display?.mode?.physicalWidth ?: DEFAULT_WIDTH
-        val height = display?.mode?.physicalHeight ?: DEFAULT_HEIGHT
-        val scale = min(1f, MAX_LONGER_SIDE.toFloat() / max(width, height))
-        return align(width * scale) to align(height * scale)
-    }
-
-    private fun align(pixels: Float): Int = max(16, (pixels / 16).roundToInt() * 16)
-
-    private fun bitRate(width: Int, height: Int): Int =
-        (width.toLong() * height * FRAME_RATE * BITS_PER_PIXEL).roundToInt().coerceIn(MIN_BIT_RATE, MAX_BIT_RATE)
 
     private companion object {
         private const val TAG = "ScreenRecorder"
-
-        private const val FRAME_RATE = 30
-        private const val KEY_FRAME_INTERVAL_SECONDS = 2
-
-        /** Longer side of the video. A larger screen is scaled down, with its layout unchanged. */
-        private const val MAX_LONGER_SIDE = 1280
-        private const val DEFAULT_WIDTH = 720
-        private const val DEFAULT_HEIGHT = 1280
-
-        /** Bits per pixel and frame: 0.12 keeps text readable in a mostly static screen. */
-        private const val BITS_PER_PIXEL = 0.12
-        private const val MIN_BIT_RATE = 1_500_000
-        private const val MAX_BIT_RATE = 8_000_000
 
         private const val PROGRESS_INTERVAL_MS = 5_000L
         private const val MAX_DURATION_NS = 10L * 60 * 1_000_000_000L
         private const val END_OF_STREAM_TIMEOUT_MS = 1_500L
         private const val SERVICE_ENDED = "The recording service was stopped before the session ended"
     }
+}
+
+/** The recorder Devin's recording service uses: Android encodes what [projection] shows into [videoFile]. */
+internal fun screenRecorderOf(
+    service: RecordingService,
+    controller: SessionController,
+    videoFile: File,
+    projection: android.media.projection.MediaProjection,
+    record: SessionRecord,
+    onEnded: () -> Unit,
+): ScreenRecorder {
+    val capture = AndroidScreenCapture(service, projection, videoFile)
+    val recorder = ScreenRecorder(controller, record, capture, onEnded)
+    // The system ended the capture: the tester used its "Stop sharing" control, or Android revoked it.
+    capture.onCaptureStopped = { controller.requestStop(record.sessionId, StopReason.SYSTEM_REVOKED) }
+    return recorder
 }

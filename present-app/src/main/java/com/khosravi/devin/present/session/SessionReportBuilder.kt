@@ -448,17 +448,24 @@ internal class SessionReportBuilder(
     @Synchronized
     private fun zip(record: SessionRecord): File {
         val zipFile = context.tmpFileForCache(zipFileName(record.sessionId))
-        // Only these three files leave Devin: nothing else of the session's folder is shared.
-        val wanted = if (record.hasVideo) ZIP_CONTENT + VIDEO_FILE else ZIP_CONTENT
-        ZipOutputStream(BufferedOutputStream(zipFile.outputStream())).use { zip ->
-            store.sessionDir(record.sessionId).listFiles().orEmpty()
-                .filter { it.isFile && it.name in wanted }
-                .sortedBy { it.name }
-                .forEach { file ->
-                    zip.putNextEntry(ZipEntry(file.name))
-                    file.inputStream().use { it.copyTo(zip) }
-                    zip.closeEntry()
-                }
+        try {
+            // Only these three files leave Devin: nothing else of the session's folder is shared.
+            val wanted = if (record.hasVideo) ZIP_CONTENT + VIDEO_FILE else ZIP_CONTENT
+            ZipOutputStream(BufferedOutputStream(zipFile.outputStream())).use { zip ->
+                store.sessionDir(record.sessionId).listFiles().orEmpty()
+                    .filter { it.isFile && it.name in wanted }
+                    .sortedBy { it.name }
+                    .forEach { file ->
+                        zip.putNextEntry(ZipEntry(file.name))
+                        file.inputStream().use { it.copyTo(zip) }
+                        zip.closeEntry()
+                    }
+            }
+        } catch (exception: Exception) {
+            // A ZIP that could not be written whole, as on a storage that ran full, is removed: a
+            // tester must not be handed one that ends in the middle of a file.
+            zipFile.delete()
+            throw SessionExportException("The ZIP of the session could not be written: ${exception.message}")
         }
         return zipFile
     }
@@ -1190,10 +1197,10 @@ internal class SessionReportBuilder(
     }
 }
 
-/** What Devin's screen shows of a report before the tester shares it. */
 /** A session cannot be shared: a file of it is missing or cannot be read. [message] names the file. */
 class SessionExportException(message: String) : IllegalStateException(message)
 
+/** What Devin's screen shows of a report before the tester shares it. */
 data class SessionReportSummary(
     /** S, the first frame. */
     val windowStartUtcMs: Long,

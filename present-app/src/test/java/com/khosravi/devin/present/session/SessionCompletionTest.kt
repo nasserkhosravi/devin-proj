@@ -3,7 +3,9 @@ package com.khosravi.devin.present.session
 import android.app.Application
 import android.os.Looper
 import androidx.test.core.app.ApplicationProvider
+import com.khosravi.devin.present.data.ClientContentProvider
 import com.khosravi.devin.present.session.SessionContract.KEY_SESSION_ID
+import com.khosravi.devin.present.tmpFileForCache
 import com.khosravi.devin.present.session.SessionContract.KEY_STATUS
 import com.khosravi.devin.present.testing.DevinDbFixture
 import com.khosravi.devin.present.testing.FakeLogSource
@@ -32,9 +34,12 @@ import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.Shadows.shadowOf
 import java.io.File
+import java.io.IOException
+import java.util.Collections
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.TimeoutException
 import java.util.zip.ZipFile
 
 /**
@@ -73,13 +78,17 @@ class SessionCompletionTest {
     }
 
     /** A new controller, as Devin has one in each of its processes. */
-    private fun newController(reportDelayMs: Long = 0L) {
+    private fun newController(reportDelayMs: Long = 0L, store: SessionStore = this.store, clientList: () -> Set<String>? = { null }) {
+        val clients = ClientContentProvider.getClientList(app).map { it.packageId }.toSet()
         controller = SessionController(
             app,
             callerResolver = MappedCallers(app, CLIENT_UID to CLIENT),
             videoValidator = { true },
             reportDelayMs = reportDelayMs,
             reportLogSource = source,
+            store = store,
+            registeredClients = { clientList() ?: clients },
+            unsavedRetryMs = 40L,
         )
     }
 
@@ -637,6 +646,29 @@ class SessionCompletionTest {
     }
 
     @Test
+    fun `a ZIP that cannot be written is not left behind, and says why`() {
+        val sessionId = recording()
+        stopByTester(sessionId)
+        val ready = ended(sessionId)
+        // The place of the ZIP in Devin's cache cannot take a new file, as a storage that ran full.
+        val zipFile = app.tmpFileForCache("devin-session-${sessionId.take(8)}.zip")
+        zipFile.mkdirs()
+
+        val failure = try {
+            controller.sharePackage(ready)
+            null
+        } catch (exception: SessionExportException) {
+            exception
+        }
+
+        assertNotNull("A ZIP was handed out although it could not be written", failure)
+        assertTrue(failure!!.message!!, failure.message!!.contains("could not be written"))
+        assertFalse("What could not be written as a whole was left behind", zipFile.exists())
+        // The session itself is untouched, and is shared once its ZIP can be written again.
+        assertTrue(controller.canShare(controller.session(sessionId)!!))
+    }
+
+    @Test
     fun `a report that no longer matches its session is brought in line with it before the session is shared`() {
         val sessionId = recording()
         stopByTester(sessionId)
@@ -732,6 +764,199 @@ class SessionCompletionTest {
         closing.get(5, TimeUnit.SECONDS)
         assertEquals(SessionState.READY, ended(sessionId).state)
         assertEquals(1, recorder.stopRequests)
+    }
+
+    // --- A store that cannot be written, as the storage of a full device ---
+
+    /** A recording with a store that can refuse to save one session, as the test decides. */
+    private fun recordingWithRefusingStore(): Pair<String, RefusingStore> {
+        val refusing = RefusingStore(app.filesDir.resolve("sessions"))
+        store = refusing
+        newController(store = refusing)
+        return recording() to refusing
+    }
+
+    private fun frames(count: Int): RecordingResult {
+        val now = System.currentTimeMillis()
+        return RecordingResult(count, 1_000_000L, count * 1_000_000L, now - 20_000L, now - 1_000L, now, System.nanoTime())
+    }
+
+    @Test
+    fun `a request whose session cannot be stored is refused, and is accepted once the store takes writes`() {
+        val refusing = RefusingStore(app.filesDir.resolve("sessions"))
+        store = refusing
+        newController(store = refusing)
+        refusing.refuseAll = true
+
+        val refused = controller.startFromRequest(SessionRequestFixture.request(), CLIENT_UID)
+
+        assertEquals(SessionContract.STATUS_INVALID_REQUEST, refused.getString(KEY_STATUS))
+        assertTrue("The client was not told why", refused.getString(SessionContract.KEY_DETAIL)!!.contains("No space left"))
+        assertTrue("A session was started", controller.sessions().isEmpty())
+
+        refusing.refuseAll = false
+        val accepted = controller.startFromRequest(SessionRequestFixture.request(), CLIENT_UID)
+        assertEquals(SessionContract.STATUS_OK, accepted.getString(KEY_STATUS))
+    }
+
+    @Test
+    fun `a start from Devin whose session cannot be stored starts nothing, and works once the store takes writes`() {
+        val refusing = RefusingStore(app.filesDir.resolve("sessions"))
+        store = refusing
+        newController(store = refusing)
+        refusing.refuseAll = true
+
+        assertNull(controller.startFromDevin(CLIENT))
+        assertTrue("A session was started", controller.sessions().isEmpty())
+
+        refusing.refuseAll = false
+        assertNotNull(controller.startFromDevin(CLIENT))
+    }
+
+    @Test
+    fun `a stop that cannot be saved still stops the capture, and is saved when the store takes writes again`() {
+        val (sessionId, refusing) = recordingWithRefusingStore()
+        controller.videoFile(sessionId).writeBytes(ByteArray(64))
+        refusing.refuse(sessionId)
+
+        controller.requestStop(sessionId, StopReason.USER)
+
+        // The capture stops whatever happens to the store, and is stopped only once.
+        assertEquals(1, recorder.stopRequests)
+        // Until the stop can be saved, the session is neither over nor ready.
+        assertEquals(SessionState.RECORDING, controller.session(sessionId)!!.state)
+
+        refusing.acceptAll()
+        await { controller.session(sessionId)?.takeIf { it.state == SessionState.FINALIZING } }
+        assertEquals(StopReason.USER, controller.session(sessionId)!!.stopReason)
+        assertEquals(1, recorder.stopRequests)
+
+        controller.onRecordingFinished(sessionId, frames(300), failure = null)
+        val ready = ended(sessionId)
+        assertEquals(SessionState.READY, ready.state)
+        assertEquals(StopReason.USER, ready.stopReason)
+    }
+
+    @Test
+    fun `a stop the tester asked for is kept when the store refuses it and the recorder closes the file meanwhile`() {
+        val (sessionId, refusing) = recordingWithRefusingStore()
+        controller.videoFile(sessionId).writeBytes(ByteArray(64))
+        refusing.refuse(sessionId)
+
+        controller.requestStop(sessionId, StopReason.USER)
+        // The recorder closes the file before the store takes the stop again.
+        controller.onRecordingFinished(sessionId, frames(300), failure = null)
+        assertEquals(SessionState.RECORDING, controller.session(sessionId)!!.state)
+
+        refusing.acceptAll()
+
+        // The session ends as the tester meant it to, not as one Devin failed to stop.
+        val ready = ended(sessionId)
+        assertEquals(SessionState.READY, ready.state)
+        assertEquals(StopReason.USER, ready.stopReason)
+        assertNull(ready.detail)
+    }
+
+    @Test
+    fun `an end of a video that cannot be saved is saved when the store takes writes again`() {
+        val (sessionId, refusing) = recordingWithRefusingStore()
+        controller.videoFile(sessionId).writeBytes(ByteArray(64))
+        refusing.refuse(sessionId)
+
+        // Devin was stopped while the screen was being recorded: the file is closed from what was saved.
+        controller.onRecordingFinished(sessionId, frames(300), failure = "Devin was stopped before the session ended.")
+
+        assertEquals(SessionState.RECORDING, controller.session(sessionId)!!.state)
+        refusing.acceptAll()
+
+        val incomplete = ended(sessionId)
+        assertEquals(SessionState.INCOMPLETE, incomplete.state)
+        assertEquals("Devin was stopped before the session ended.", incomplete.detail)
+        assertEquals(StopReason.ERROR, incomplete.stopReason)
+        assertTrue(incomplete.hasVideo)
+    }
+
+    @Test
+    fun `progress that cannot be saved does not stop the recording, and is saved with what comes next`() {
+        val (sessionId, refusing) = recordingWithRefusingStore()
+        val firstFrameUtcMs = System.currentTimeMillis()
+        val record = controller.session(sessionId)!!
+        refusing.refuse(sessionId)
+
+        controller.saveProgress(record.copy(frameCount = 1, firstFrameUtcMs = firstFrameUtcMs, firstFramePtsUs = 1_000_000L))
+
+        assertEquals(SessionState.RECORDING, controller.session(sessionId)!!.state)
+        assertEquals(0, controller.session(sessionId)!!.frameCount)
+
+        refusing.acceptAll()
+        controller.saveProgress(record.copy(frameCount = 90, firstFrameUtcMs = firstFrameUtcMs, firstFramePtsUs = 1_000_000L))
+
+        val saved = controller.session(sessionId)!!
+        assertEquals(90, saved.frameCount)
+        assertEquals(firstFrameUtcMs, saved.firstFrameUtcMs)
+        // The first frame opens the report window: its snapshot of the open requests is taken with it.
+        await { store.startSnapshotFile(sessionId).takeIf { it.isFile } }
+    }
+
+    @Test
+    fun `a start from Devin does not hold the controller while the client list is read`() {
+        // Called on Devin's main thread, the client list is read on another thread. The test holds
+        // that read, as a slow store would, and looks whether a screen gets the controller meanwhile.
+        val reading = CountDownLatch(1)
+        val answered = CountDownLatch(1)
+        newController(clientList = {
+            reading.countDown()
+            assertTrue("The held read of the client list was not let go", answered.await(10, TimeUnit.SECONDS))
+            setOf(CLIENT)
+        })
+        val probe = Executors.newFixedThreadPool(2)
+        val freeWhileReading = probe.submit<String> {
+            assertTrue("The client list was not read", reading.await(5, TimeUnit.SECONDS))
+            val answer = probe.submit<SessionRecord?> { controller.session("no-such-session") }
+            try {
+                answer.get(2, TimeUnit.SECONDS)
+                "free"
+            } catch (exception: TimeoutException) {
+                "held"
+            } finally {
+                answered.countDown()
+            }
+        }
+
+        val started = controller.startFromDevin(CLIENT)
+
+        assertEquals("A screen that asked the controller while the client list was read waited for it", "free", freeWhileReading.get(10, TimeUnit.SECONDS))
+        assertNotNull(started)
+        probe.shutdownNow()
+    }
+}
+
+/** The session store with a storage that can refuse a write, as a full one does. */
+private class RefusingStore(root: File) : SessionStore(root) {
+
+    companion object {
+        /** What a full storage says when it cannot take a write. */
+        private const val NO_SPACE = "No space left on device"
+    }
+
+    /** Whether every save is refused. */
+    @Volatile
+    var refuseAll = false
+
+    private val refused = Collections.synchronizedSet(HashSet<String>())
+
+    fun refuse(sessionId: String) {
+        refused.add(sessionId)
+    }
+
+    fun acceptAll() {
+        refused.clear()
+        refuseAll = false
+    }
+
+    override fun save(record: SessionRecord) {
+        if (refuseAll || record.sessionId in refused) throw IOException(NO_SPACE)
+        super.save(record)
     }
 }
 

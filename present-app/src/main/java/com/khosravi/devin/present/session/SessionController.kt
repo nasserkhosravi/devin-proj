@@ -26,6 +26,8 @@ import java.util.UUID
 import java.util.concurrent.ExecutionException
 import java.util.concurrent.Executors
 import java.util.concurrent.FutureTask
+import java.util.concurrent.ScheduledExecutorService
+import java.util.concurrent.TimeUnit
 
 /** A session request as a client app sent it. Nothing in it is trusted as identity. */
 internal data class SessionRequest(
@@ -151,9 +153,14 @@ class SessionController internal constructor(
     private val reportDelayMs: Long = SessionReportBuilder.BUILD_DELAY_AFTER_STOP_MS,
     /** Where the report reads the rows of the client. Devin reads its log store; a test supplies rows. */
     reportLogSource: SessionLogSource? = null,
+    /** How long to wait before saving again what the store could not take. */
+    private val unsavedRetryMs: Long = UNSAVED_RETRY_MS,
+    /** Keeps the session records. Devin's own writes them next to the videos; a test passes one that can refuse a write. */
+    private val store: SessionStore = SessionStore(app.filesDir.resolve(SESSIONS_DIR)),
+    /** The apps allowed to ask for a session. Devin's own reads its client list; a test decides without a store. */
+    private val registeredClients: () -> Set<String> = { ClientContentProvider.getClientList(app).mapTo(HashSet()) { it.packageId } },
 ) {
 
-    private val store = SessionStore(app.filesDir.resolve(SESSIONS_DIR))
     private val appPref = AppPref(app)
     private val notifications = SessionNotifications(app)
     private val reportBuilder = SessionReportBuilder(
@@ -167,10 +174,16 @@ class SessionController internal constructor(
     private val storeReader = Executors.newSingleThreadExecutor { runnable ->
         Thread(runnable, "DevinSessionStoreRead").apply { isDaemon = true }
     }
-    /** Checks and closes video files that no recorder reports on, off the thread that asked for it. */
-    private val fileExecutor = Executors.newSingleThreadExecutor { runnable ->
+    /** Checks and closes video files that no recorder reports on, off the thread that asked for it, and saves again what the store refused. */
+    private val fileExecutor: ScheduledExecutorService = Executors.newSingleThreadScheduledExecutor { runnable ->
         Thread(runnable, "DevinSessionFiles").apply { isDaemon = true }
     }
+
+    /** A stop that was asked for while the store could not be written, by session. */
+    private val unsavedStops = HashMap<String, UnsavedStop>()
+
+    /** An end of a video that the recorder reported while the store could not be written, by session. */
+    private val unsavedCloses = HashMap<String, UnsavedClose>()
     private val listeners = ArrayList<Listener>()
     private val lock = Any()
 
@@ -248,7 +261,14 @@ class SessionController internal constructor(
                 hostBuildLabel = request.hostBuildLabel,
                 sdkVersion = request.sdkVersion,
             )
-            store.save(record)
+            try {
+                store.save(record)
+            } catch (exception: Exception) {
+                // The store could not be written, as when its storage is full. The client is told
+                // that its request was not taken, so that it does not wait for a session.
+                Log.e(TAG, "Session request ${request.requestId} could not be saved, so it was not accepted", exception)
+                return SessionContract.response(SessionContract.STATUS_INVALID_REQUEST, "Devin could not store the session: ${exception.message}")
+            }
             notifyChanged()
             SessionContract.sessionResponse(record.sessionId, record.state)
         }
@@ -301,9 +321,6 @@ class SessionController internal constructor(
         putInt(SessionContract.KEY_MAX_PROTOCOL_VERSION, SessionContract.PROTOCOL_VERSION)
     }
 
-    private fun registeredClients(): Set<String> =
-        ClientContentProvider.getClientList(app).mapTo(HashSet()) { it.packageId }
-
     /**
      * The registered clients for a call that may come from Devin's main thread. Devin's screens
      * start a session there, and Devin's database refuses that thread: a local provider runs on
@@ -332,22 +349,35 @@ class SessionController internal constructor(
      * A request from a client app carries the app's own version. Here Devin reads the version of
      * the installed package instead. Which run of the app it is stays unknown.
      */
-    fun startFromDevin(clientPackage: String): SessionRecord? = synchronized(lock) {
-        expireStaleSessions()
-        if (activeSession() != null || clientPackage !in registeredClientsOffTheMainThread()) return null
-        val installed = installedVersionOf(clientPackage)
-        val record = SessionRecord(
-            sessionId = UUID.randomUUID().toString(),
-            source = SessionSource.NOTIFICATION,
-            clientPackage = clientPackage,
-            requestedAtUtcMs = System.currentTimeMillis(),
-            requestedAtElapsedMs = SystemClock.elapsedRealtime(),
-            hostVersionName = installed?.versionName?.takeIf { it.isNotEmpty() },
-            hostVersionCode = installed?.let { versionCodeOf(it) },
-        )
-        store.save(record)
-        notifyChanged()
-        record
+    fun startFromDevin(clientPackage: String): SessionRecord? {
+        // The client list is read before the controller's lock is taken. Devin's screens call this
+        // on the main thread, and the lock is what a stop, a screen or a report waits for: it is
+        // not held while the list is being read.
+        if (clientPackage !in registeredClientsOffTheMainThread()) return null
+        return synchronized(lock) {
+            expireStaleSessions()
+            if (activeSession() != null) return null
+            val installed = installedVersionOf(clientPackage)
+            val record = SessionRecord(
+                sessionId = UUID.randomUUID().toString(),
+                source = SessionSource.NOTIFICATION,
+                clientPackage = clientPackage,
+                requestedAtUtcMs = System.currentTimeMillis(),
+                requestedAtElapsedMs = SystemClock.elapsedRealtime(),
+                hostVersionName = installed?.versionName?.takeIf { it.isNotEmpty() },
+                hostVersionCode = installed?.let { versionCodeOf(it) },
+            )
+            try {
+                store.save(record)
+            } catch (exception: Exception) {
+                // The store could not be written, as when its storage is full. No session was started,
+                // and nothing is left for a later start to trip over.
+                Log.e(TAG, "A session for $clientPackage could not be saved, so it was not started", exception)
+                return null
+            }
+            notifyChanged()
+            record
+        }
     }
 
     private fun installedVersionOf(packageName: String): PackageInfo? = try {
@@ -426,7 +456,15 @@ class SessionController internal constructor(
                     stopReason = reason,
                     detail = detail ?: record.detail,
                 )
-                store.save(stopping)
+                try {
+                    store.save(stopping)
+                } catch (exception: Exception) {
+                    // The store could not be written, as when its storage is full. The screen stops
+                    // being captured whatever happens to the store: the stop is saved when it can be.
+                    Log.e(TAG, "The stop of session $sessionId could not be saved. It is saved when the store takes writes again.", exception)
+                    unsavedStops[sessionId] = UnsavedStop(now, reason, detail ?: record.detail)
+                    scheduleUnsavedRetry()
+                }
                 notifyChanged()
                 val activeRecorder = recorder
                 if (activeRecorder?.sessionId == sessionId) {
@@ -435,7 +473,7 @@ class SessionController internal constructor(
                 } else {
                     // No recorder is running, so nothing will report: what was saved of the recording is all there is.
                     // The file is checked and closed off this thread, which may be Devin's main thread.
-                    closeFromSaved(sessionId, failure = null)
+                    closeFromSaved(sessionId, failure = null, reasonIfNeverStopped = reason)
                 }
             }
             // Already stopping, or already over.
@@ -462,10 +500,75 @@ class SessionController internal constructor(
         if (synchronized(lock) { store.load(sessionId)?.state?.isActive } != true) return
         val readability = readabilityOf(sessionId, result)
         synchronized(lock) {
-            // The session may have changed while its file was checked.
-            val record = store.load(sessionId)?.takeIf { it.state.isActive } ?: return
-            closeVideo(record, result, failure, reasonIfNeverStopped, readability)
+            // The session may have changed while its file was checked. A stop that could not be
+            // saved is applied now, so that the session ends with the reason the tester asked for.
+            val record = store.load(sessionId)?.takeIf { it.state.isActive }?.let(::withUnsavedStop) ?: return
+            try {
+                closeVideo(record, result, failure, reasonIfNeverStopped, readability)
+                unsavedStops.remove(sessionId)
+                unsavedCloses.remove(sessionId)
+            } catch (exception: Exception) {
+                // The store could not be written, as when its storage is full. The session stays
+                // open, as unfinished, and its end is saved when the store takes writes again.
+                Log.e(TAG, "The end of session $sessionId could not be saved. It is saved when the store takes writes again.", exception)
+                unsavedCloses[sessionId] = UnsavedClose(result, failure, reasonIfNeverStopped, readability)
+                scheduleUnsavedRetry()
+            }
         }
+    }
+
+    /** A stop that was asked for but not saved: when, why, and what is known of it. */
+    private class UnsavedStop(val stopRequestedAtUtcMs: Long, val reason: StopReason, val detail: String?)
+
+    /** An end of a video that the recorder reported, kept until it can be saved. */
+    private class UnsavedClose(
+        val result: RecordingResult,
+        val failure: String?,
+        val reasonIfNeverStopped: StopReason,
+        val readability: VideoReadability,
+    )
+
+    /** A recording with the stop that could not be saved for it applied, or the recording itself when there is none. */
+    private fun withUnsavedStop(record: SessionRecord): SessionRecord {
+        val stop = unsavedStops[record.sessionId] ?: return record
+        if (record.state != SessionState.RECORDING) return record
+        return record.copy(state = SessionState.FINALIZING, stopRequestedAtUtcMs = stop.stopRequestedAtUtcMs, stopReason = stop.reason, detail = stop.detail)
+    }
+
+    /** Saves again what the store could not take, until it takes writes. Runs off the main thread. */
+    private fun retryUnsaved() {
+        unsavedStops.entries.toList().forEach { (sessionId, stop) ->
+            try {
+                // Only a session that is still recording gets the stop: one that moved on saved it another way.
+                val record = store.load(sessionId)?.takeIf { it.state == SessionState.RECORDING }
+                if (record != null) store.save(withUnsavedStop(record))
+                unsavedStops.remove(sessionId)
+            } catch (exception: Exception) {
+                Log.w(TAG, "The stop of session $sessionId could still not be saved", exception)
+            }
+        }
+        unsavedCloses.entries.toList().forEach { (sessionId, close) ->
+            try {
+                val record = store.load(sessionId)?.takeIf { it.state.isActive && !it.isVideoClosed }?.let(::withUnsavedStop)
+                if (record != null) closeVideo(record, close.result, close.failure, close.reasonIfNeverStopped, close.readability)
+                unsavedCloses.remove(sessionId)
+                unsavedStops.remove(sessionId)
+            } catch (exception: Exception) {
+                Log.w(TAG, "The end of session $sessionId could still not be saved", exception)
+            }
+        }
+        if (unsavedStops.isNotEmpty() || unsavedCloses.isNotEmpty()) scheduleUnsavedRetry()
+    }
+
+    private fun scheduleUnsavedRetry() {
+        fileExecutor.schedule(
+            {
+                synchronized(lock) { retryUnsaved() }
+                notifyChanged()
+            },
+            unsavedRetryMs,
+            TimeUnit.MILLISECONDS,
+        )
     }
 
     /**
@@ -535,7 +638,7 @@ class SessionController internal constructor(
             store.save(ended.copy(state = SessionState.CANCELLED, detail = ended.detail ?: NO_FRAME_DETAIL))
         } else {
             // `FINALIZING` whatever the state was: the recorder can close the file by itself, after an error.
-            store.save(ended.copy(state = SessionState.FINALIZING, stopReason = ended.stopReason ?: StopReason.ERROR))
+            store.save(ended.copy(state = SessionState.FINALIZING, stopReason = ended.stopReason ?: reasonIfNeverStopped))
             // The report waits for the lines that are still on their way to Devin.
             reportBuilder.buildLater(ended.sessionId, reportDelayMs)
             armStaleCheck()
@@ -801,7 +904,14 @@ class SessionController internal constructor(
     fun saveProgress(record: SessionRecord) = synchronized(lock) {
         val current = store.load(record.sessionId)
         if (current?.state != SessionState.RECORDING) return
-        store.save(record)
+        try {
+            store.save(record)
+        } catch (exception: Exception) {
+            // The frames are counted in the recorder until they can be saved: a store that cannot
+            // be written must not stop the recording.
+            Log.w(TAG, "The progress of session ${record.sessionId} could not be saved", exception)
+            return
+        }
         // The first frame opens the report window. The requests of the app that are open at that
         // moment are noted once, with it.
         if (record.firstFrameUtcMs != null && current.firstFrameUtcMs == null) reportBuilder.snapshotLater(record)
@@ -837,6 +947,9 @@ class SessionController internal constructor(
 
         private const val REPORT_TIMEOUT_DETAIL = "The report was not completed in time."
         private const val RECORDER_TIMEOUT_DETAIL = "The recorder stopped before the video file was closed."
+
+        /** How long to wait before saving again a stop or an end of a video that the store could not take. */
+        private const val UNSAVED_RETRY_MS = 5_000L
 
         @Volatile
         private var instance: SessionController? = null
