@@ -29,6 +29,13 @@ object SessionContract {
     const val KEY_HOST_BUILD_LABEL = "devin.host_build_label"
     const val KEY_SDK_VERSION = "devin.sdk_version"
 
+    /**
+     * Where an app that may be recorded declares the label of its build, as a `meta-data` entry
+     * of its manifest. Devin reads it when it starts a session itself, since no request of the app
+     * tells it then. An app that declares none, as an older build, has an unknown label.
+     */
+    const val META_HOST_BUILD_LABEL = "devin.qa.host_build_label"
+
     const val KEY_STATUS = "devin.status"
     const val KEY_SESSION_ID = "devin.session_id"
     const val KEY_SESSION_STATE = "devin.session_state"

@@ -550,6 +550,69 @@ class SessionReportTest {
         assertTrue(storedAgain.getJSONObject("request").getJSONObject("postData").isNull("text"))
     }
 
+    // --- The clocks of the window ---
+
+    @Test
+    fun `the window opens at the presentation of the first frame, which is mapped from the monotonic clock`() {
+        // The encoder gave the first frame out 120 ms after the frame was presented.
+        val record = recorded().copy(firstFrameUtcMs = FIRST_FRAME_UTC_MS + 120L)
+        source.events = listOf(event(201, at(10) + 100L), event(202, at(10) - 100L))
+
+        val report = builder.build(record)
+        val time = report.getJSONObject("time")
+
+        assertEquals(FIRST_FRAME_UTC_MS, time.getLong("first_frame_utc_ms"))
+        assertTrue(time.getBoolean("first_frame_is_estimated"))
+        assertEquals(FIRST_FRAME_UTC_MS + 120L, time.getLong("first_frame_encoder_output_utc_ms"))
+        // A line logged while the first frame was on screen, before the encoder gave it out, is
+        // in the report at the place where the video shows it.
+        assertEquals(listOf(201L), report.rowIds("events"))
+        assertEquals(100L, report.objects("events").single().getLong("offset_ms"))
+        assertFalse(codesOf(report).contains("FIRST_FRAME_TIME_FROM_ENCODER_OUTPUT"))
+        assertTrue(time.getString("estimated_endpoints").contains("presentation time"))
+    }
+
+    @Test
+    fun `when the two clocks of a recording disagree, the window opens at the encoder's time and the report says so`() {
+        // A minute between the presentation of a frame and the encoder giving it out is no lag
+        // of an encoder: the wall clock was corrected between the two readings.
+        val record = recorded().copy(firstFrameUtcMs = FIRST_FRAME_UTC_MS + 60_000L)
+
+        val report = builder.build(record)
+        val time = report.getJSONObject("time")
+
+        assertEquals(FIRST_FRAME_UTC_MS + 60_000L, time.getLong("first_frame_utc_ms"))
+        assertFalse(time.getBoolean("first_frame_is_estimated"))
+        assertTrue(codesOf(report).contains("FIRST_FRAME_TIME_FROM_ENCODER_OUTPUT"))
+        assertTrue(report.objects("coverage_gaps").single { it.getString("code") == "FIRST_FRAME_TIME_FROM_ENCODER_OUTPUT" }
+            .getString("explanation").contains("encoder gave the first frame out"))
+    }
+
+    @Test
+    fun `a session recorded before the clock pair was kept opens at the encoder's time`() {
+        val report = builder.build(recorded().copy(recordingStartedNanos = null))
+
+        assertFalse(report.getJSONObject("time").getBoolean("first_frame_is_estimated"))
+        assertEquals(FIRST_FRAME_UTC_MS, report.getJSONObject("time").getLong("first_frame_utc_ms"))
+        assertTrue(codesOf(report).contains("FIRST_FRAME_TIME_FROM_ENCODER_OUTPUT"))
+    }
+
+    @Test
+    fun `the report says how long the encoder took with the frames, and a record keeps it`() {
+        val lag = EncoderLag(frames = 300, minMs = 12, p50Ms = 40, p95Ms = 95, maxMs = 800)
+        assertEquals(lag, SessionRecord.fromJson(recorded().copy(encoderLag = lag).toJson())!!.encoderLag)
+
+        val measured = builder.build(recorded().copy(encoderLag = lag)).getJSONObject("time").getJSONObject("accuracy").getJSONObject("encoder_lag")
+
+        assertEquals(300, measured.getInt("frames"))
+        assertEquals(12L, measured.getLong("min_ms"))
+        assertEquals(40L, measured.getLong("p50_ms"))
+        assertEquals(95L, measured.getLong("p95_ms"))
+        assertEquals(800L, measured.getLong("max_ms"))
+        // A record without the measure, as one of an earlier Devin, says so rather than nothing.
+        assertTrue(builder.build(recorded()).getJSONObject("time").getJSONObject("accuracy").isNull("encoder_lag"))
+    }
+
     /** Whether any member of [value], at any depth, is JSON null. */
     private fun holdsNull(value: Any?): Boolean = when (value) {
         is JSONObject -> value.keys().asSequence().any { value.isNull(it) || holdsNull(value.opt(it)) }

@@ -1,10 +1,13 @@
 package com.khosravi.devin.present.session
 
 import android.app.Application
+import android.content.pm.ApplicationInfo
 import android.content.pm.PackageInfo
 import android.os.Bundle
 import android.os.SystemClock
 import androidx.test.core.app.ApplicationProvider
+import com.khosravi.devin.present.session.SessionContract
+import com.khosravi.devin.present.session.StopReason
 import com.khosravi.devin.present.testing.DevinDbFixture
 import com.khosravi.devin.present.testing.MappedCallers
 import com.khosravi.devin.present.testing.ProviderFixture
@@ -334,6 +337,14 @@ class SessionContractTest {
         setLongVersionCode(versionCode)
     }
 
+    /** The installed client, whose manifest declares [buildLabel], as a recording flavor of Passenger does. */
+    private fun installed(versionName: String, versionCode: Long, buildLabel: String) = installed(versionName, versionCode).apply {
+        applicationInfo = ApplicationInfo().apply {
+            packageName = CLIENT
+            metaData = Bundle().apply { putString(SessionContract.META_HOST_BUILD_LABEL, buildLabel) }
+        }
+    }
+
     @Test
     fun `Devin starts a session for a registered client, with the version that is installed`() {
         shadowOf(app.packageManager).installPackage(installed("16.2.1", 7_000L))
@@ -351,6 +362,41 @@ class SessionContractTest {
         assertNull(record.sdkVersion)
         assertEquals(SessionState.PENDING_CONSENT, record.state)
         assertEquals(record, sessions().single())
+    }
+
+    @Test
+    fun `Devin writes the build label that the installed app declares in its manifest`() {
+        shadowOf(app.packageManager).installPackage(installed("16.2.1", 7_000L, buildLabel = "DevCloudQADebug"))
+
+        val record = controller.startFromDevin(CLIENT)!!
+
+        // No request of the app came, so this was read from the package that is installed.
+        assertEquals("DevCloudQADebug", record.hostBuildLabel)
+        assertEquals(record, sessions().single())
+    }
+
+    @Test
+    fun `Devin writes the label of the app that is installed now, not the one an earlier start saw`() {
+        shadowOf(app.packageManager).installPackage(installed("16.2.1", 7_000L, buildLabel = "DevCloudQADebug"))
+        val first = controller.startFromDevin(CLIENT)!!
+        controller.requestStop(first.sessionId, StopReason.USER)
+
+        // The tester replaced the app by another flavor, which has the same id.
+        shadowOf(app.packageManager).installPackage(installed("16.2.1", 7_000L, buildLabel = "ProdMonitoringDebug"))
+
+        assertEquals("ProdMonitoringDebug", controller.startFromDevin(CLIENT)!!.hostBuildLabel)
+    }
+
+    @Test
+    fun `a label that is not text, as a resource, is not taken for one`() {
+        shadowOf(app.packageManager).installPackage(installed("16.2.1", 7_000L).apply {
+            applicationInfo = ApplicationInfo().apply {
+                packageName = CLIENT
+                metaData = Bundle().apply { putInt(SessionContract.META_HOST_BUILD_LABEL, 0x7F00_0001) }
+            }
+        })
+
+        assertNull(controller.startFromDevin(CLIENT)!!.hostBuildLabel)
     }
 
     @Test

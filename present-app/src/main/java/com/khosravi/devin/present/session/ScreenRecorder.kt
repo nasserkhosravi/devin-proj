@@ -43,6 +43,9 @@ internal class ScreenRecorder(
     private var lastProgressSaveAt = 0L
     private var firstFrameSaved = false
 
+    /** How long the encoder took with each frame it wrote; kept to explain the timing of the report. */
+    private val encoderLag = EncoderLagMeasure()
+
     /** The fields below belong to the recorder thread. */
     private var endOfStreamSignaled = false
     private var endOfStreamDeadline = 0L
@@ -102,6 +105,9 @@ internal class ScreenRecorder(
                     if (!hasFrame) capture.releaseOutput(index)
                     if (written) {
                         val nowUtc = System.currentTimeMillis()
+                        // The frame's presentation time and this reading are both on the device's
+                        // monotonic clock: their difference is how long the encoder took with it.
+                        encoderLag.add(System.nanoTime() / 1_000 - bufferInfo.presentationTimeUs)
                         if (firstFramePtsUs == null) {
                             firstFramePtsUs = bufferInfo.presentationTimeUs
                             firstFrameUtcMs = nowUtc
@@ -182,6 +188,7 @@ internal class ScreenRecorder(
             lastFrameUtcMs,
             captureStoppedAtUtcMs,
             captureStoppedNanos,
+            encoderLag.toLag(),
         )
         controller.onRecorderDetached(this)
         controller.onRecordingFinished(sessionId, result, failure ?: fileFailure?.let { "The video file was not closed, so it cannot play: ${it.message}" })

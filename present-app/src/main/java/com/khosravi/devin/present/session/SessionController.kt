@@ -2,6 +2,7 @@ package com.khosravi.devin.present.session
 
 import android.app.Application
 import android.content.pm.PackageInfo
+import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
@@ -13,6 +14,7 @@ import com.khosravi.devin.present.data.ClientContentProvider
 import com.khosravi.devin.present.session.SessionContract.KEY_CREATED_AT_ELAPSED_MS
 import com.khosravi.devin.present.session.SessionContract.KEY_CREATED_AT_UTC_MS
 import com.khosravi.devin.present.session.SessionContract.KEY_HOST_BUILD_LABEL
+import com.khosravi.devin.present.session.SessionContract.META_HOST_BUILD_LABEL
 import com.khosravi.devin.present.session.SessionContract.KEY_HOST_PACKAGE
 import com.khosravi.devin.present.session.SessionContract.KEY_HOST_RUN_ID
 import com.khosravi.devin.present.session.SessionContract.KEY_HOST_VERSION_CODE
@@ -95,9 +97,11 @@ private class RequestFields(private val extras: Bundle) {
 /**
  * What the recorder measured, handed to the controller once the video file is closed.
  *
- * [firstFrameUtcMs] is S, the first frame the encoder wrote. [captureStoppedAtUtcMs] is E, the
- * moment the screen capture stopped; it is `null` when the capture never stopped in the process
- * that recorded, which happens when Devin's process ends first.
+ * [firstFrameUtcMs] is the wall clock at the moment the encoder gave the first frame out. It is a
+ * little after the frame was presented, which is when the video starts; the report window opens
+ * at the presentation, see [SessionRecord.firstFramePresentedUtcMs]. [captureStoppedAtUtcMs] is
+ * E, the moment the screen capture stopped; it is `null` when the capture never stopped in the
+ * process that recorded, which happens when Devin's process ends first.
  */
 data class RecordingResult(
     val frameCount: Int,
@@ -107,6 +111,7 @@ data class RecordingResult(
     val lastFrameUtcMs: Long?,
     val captureStoppedAtUtcMs: Long?,
     val captureStoppedNanos: Long?,
+    val encoderLag: EncoderLag? = null,
 ) {
     companion object {
         /** What is known of a recording from its saved record, for a file that no recorder will report on. */
@@ -118,6 +123,7 @@ data class RecordingResult(
             lastFrameUtcMs = record.lastFrameUtcMs,
             captureStoppedAtUtcMs = record.captureStoppedAtUtcMs,
             captureStoppedNanos = record.captureStoppedNanos,
+            encoderLag = record.encoderLag,
         )
     }
 }
@@ -346,8 +352,9 @@ class SessionController internal constructor(
      * Devin. The app must be a registered client, because its logs are what a report is made
      * of. Returns `null` while another session is active, or when the app is no client.
      *
-     * A request from a client app carries the app's own version. Here Devin reads the version of
-     * the installed package instead. Which run of the app it is stays unknown.
+     * A request from a client app carries the app's own version and build label. Here Devin reads
+     * the version of the installed package, and the build label it declares in its manifest. Which
+     * run of the app it is stays unknown, and a build that declares no label has an unknown one.
      */
     fun startFromDevin(clientPackage: String): SessionRecord? {
         // The client list is read before the controller's lock is taken. Devin's screens call this
@@ -366,6 +373,7 @@ class SessionController internal constructor(
                 requestedAtElapsedMs = SystemClock.elapsedRealtime(),
                 hostVersionName = installed?.versionName?.takeIf { it.isNotEmpty() },
                 hostVersionCode = installed?.let { versionCodeOf(it) },
+                hostBuildLabel = installedBuildLabelOf(clientPackage),
             )
             try {
                 store.save(record)
@@ -383,6 +391,24 @@ class SessionController internal constructor(
     private fun installedVersionOf(packageName: String): PackageInfo? = try {
         app.packageManager.getPackageInfo(packageName, 0)
     } catch (exception: android.content.pm.PackageManager.NameNotFoundException) {
+        null
+    }
+
+    /**
+     * The build label the installed app declares in its manifest, read from the package that is
+     * installed now: two builds of the app with the same id are told apart by it. `null` when the
+     * app is not installed, declares no label, as an older build does not, or declares one of
+     * another type.
+     */
+    private fun installedBuildLabelOf(packageName: String): String? = try {
+        app.packageManager
+            .getApplicationInfo(packageName, PackageManager.GET_META_DATA)
+            .metaData
+            ?.getString(META_HOST_BUILD_LABEL)
+            ?.trim()
+            ?.takeIf { it.isNotEmpty() }
+    } catch (exception: Exception) {
+        // android.content.pm.PackageManager.NameNotFoundException, or a label that is not text.
         null
     }
 
@@ -624,6 +650,7 @@ class SessionController internal constructor(
             lastFrameUtcMs = result.lastFrameUtcMs,
             captureStoppedAtUtcMs = result.captureStoppedAtUtcMs ?: record.captureStoppedAtUtcMs,
             captureStoppedNanos = result.captureStoppedNanos ?: record.captureStoppedNanos,
+            encoderLag = result.encoderLag ?: record.encoderLag,
             videoSizeBytes = if (readable) readability.writtenBytes else 0L,
             videoClosed = true,
         )

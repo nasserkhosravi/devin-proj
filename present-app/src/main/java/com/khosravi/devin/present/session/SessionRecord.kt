@@ -102,6 +102,7 @@ data class SessionRecord(
     val captureStoppedNanos: Long? = null,
     val lastFrameUtcMs: Long? = null,
     val lastFramePtsUs: Long? = null,
+    val encoderLag: EncoderLag? = null,
     val frameCount: Int = 0,
     val videoSizeBytes: Long = 0,
     val videoClosed: Boolean = false,
@@ -153,6 +154,30 @@ data class SessionRecord(
         return startUtc + (ptsUs - startNanos / 1_000) / 1_000
     }
 
+    /**
+     * The wall clock of the first frame's presentation, when it can be trusted. The first frame is
+     * at the start of the video when it is presented, not when the encoder gives it out; its
+     * presentation time is on the device's monotonic clock, and is mapped to the wall clock through
+     * the pair read when the recording started.
+     *
+     * The mapping is taken only when it agrees with what was observed: the encoder gives a frame
+     * out shortly after it is presented, so the two are at most [MAX_FIRST_FRAME_LAG_MS] apart. A
+     * wider difference means that a member is missing, as in a session recorded before the clock
+     * pair was kept, or that the wall clock was corrected between the two readings.
+     */
+    fun firstFramePresentedUtcMs(): Long? {
+        val startUtc = recordingStartedAtUtcMs ?: return null
+        val startNanos = recordingStartedNanos ?: return null
+        val ptsUs = firstFramePtsUs ?: return null
+        val encoderOutputUtcMs = firstFrameUtcMs ?: return null
+        val presentedUtcMs = startUtc + (ptsUs - startNanos / 1_000) / 1_000
+        val lagMs = encoderOutputUtcMs - presentedUtcMs
+        return presentedUtcMs.takeIf { lagMs in -PRESENTED_TOLERANCE_MS..MAX_FIRST_FRAME_LAG_MS }
+    }
+
+    /** The wall clock of the last frame's presentation, from its presentation time. */
+    fun lastFramePresentedUtcMs(): Long? = lastFramePtsUs?.let { frameUtcMs(it) }
+
     fun toJson(): JSONObject = JSONObject().apply {
         put(KEY_SESSION_ID, sessionId)
         put(KEY_SOURCE, source.name)
@@ -174,6 +199,7 @@ data class SessionRecord(
         put(KEY_CAPTURE_STOPPED_NANOS, captureStoppedNanos)
         put(KEY_LAST_FRAME_UTC_MS, lastFrameUtcMs)
         put(KEY_LAST_FRAME_PTS_US, lastFramePtsUs)
+        put(KEY_ENCODER_LAG, encoderLag?.toJson() ?: JSONObject.NULL)
         put(KEY_FRAME_COUNT, frameCount)
         put(KEY_VIDEO_SIZE_BYTES, videoSizeBytes)
         put(KEY_VIDEO_CLOSED, videoClosed)
@@ -208,6 +234,7 @@ data class SessionRecord(
                 captureStoppedNanos = json.optLongOrNull(KEY_CAPTURE_STOPPED_NANOS),
                 lastFrameUtcMs = json.optLongOrNull(KEY_LAST_FRAME_UTC_MS),
                 lastFramePtsUs = json.optLongOrNull(KEY_LAST_FRAME_PTS_US),
+                encoderLag = EncoderLag.fromJson(json.optJSONObject(KEY_ENCODER_LAG)),
                 frameCount = json.optInt(KEY_FRAME_COUNT),
                 videoSizeBytes = json.optLong(KEY_VIDEO_SIZE_BYTES),
                 videoClosed = json.optBoolean(KEY_VIDEO_CLOSED),
@@ -248,6 +275,7 @@ data class SessionRecord(
         private const val KEY_CAPTURE_STOPPED_NANOS = "capture_stopped_nanos"
         private const val KEY_LAST_FRAME_UTC_MS = "last_frame_utc_ms"
         private const val KEY_LAST_FRAME_PTS_US = "last_frame_pts_us"
+        private const val KEY_ENCODER_LAG = "encoder_lag"
         private const val KEY_FRAME_COUNT = "frame_count"
         private const val KEY_VIDEO_SIZE_BYTES = "video_size_bytes"
         private const val KEY_VIDEO_CLOSED = "video_closed"
@@ -256,5 +284,56 @@ data class SessionRecord(
         private const val KEY_STATE = "state"
         private const val KEY_DETAIL = "detail"
         private const val KEY_REPORT_FAILURE = "report_failure"
+
+        /** The most that the encoder of a working device is taken to take with the first frame. */
+        private const val MAX_FIRST_FRAME_LAG_MS = 5_000L
+
+        /** What a first frame may seem to be given out before it was presented by: the two times are rounded to the millisecond. */
+        private const val PRESENTED_TOLERANCE_MS = 1_000L
+    }
+}
+
+/**
+ * How long the encoder took with the frames it wrote. For every frame of a recording, the time
+ * from its presentation to the moment the encoder gave it out. Both are read on the device's
+ * monotonic clock, so the measure needs no mapping to the wall clock.
+ */
+data class EncoderLag(val frames: Int, val minMs: Long, val p50Ms: Long, val p95Ms: Long, val maxMs: Long) {
+
+    fun toJson(): JSONObject = JSONObject().apply {
+        put("frames", frames)
+        put("min_ms", minMs)
+        put("p50_ms", p50Ms)
+        put("p95_ms", p95Ms)
+        put("max_ms", maxMs)
+    }
+
+    companion object {
+        fun fromJson(json: JSONObject?): EncoderLag? {
+            if (json == null || json.isNull("frames") || json.optInt("frames") <= 0) return null
+            return EncoderLag(json.optInt("frames"), json.optLong("min_ms"), json.optLong("p50_ms"), json.optLong("p95_ms"), json.optLong("max_ms"))
+        }
+    }
+}
+
+/** Collects the encoder's lag over the frames of one recording, on the recorder's thread. */
+internal class EncoderLagMeasure {
+    private var lags = LongArray(256)
+    private var count = 0
+
+    fun add(lagUs: Long) {
+        if (count == lags.size) lags = lags.copyOf(lags.size * 2)
+        lags[count++] = lagUs / 1_000
+    }
+
+    /**
+     * The lags measured so far. The median and the 95th percentile are taken as the validation
+     * tool takes them: the value at the rounded position of the sorted lags.
+     */
+    fun toLag(): EncoderLag? {
+        if (count == 0) return null
+        val sorted = lags.copyOf(count).sortedArray()
+        fun at(share: Double): Long = sorted[Math.rint(share * (count - 1)).toInt()]
+        return EncoderLag(count, sorted[0], at(0.5), at(0.95), sorted[count - 1])
     }
 }

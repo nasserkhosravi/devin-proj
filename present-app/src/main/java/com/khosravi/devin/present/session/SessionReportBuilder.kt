@@ -206,10 +206,19 @@ internal class StoreLogSource(private val context: Context) : SessionLogSource {
  * The report window of one session, on the wall clock. It opens at S, the first frame the encoder
  * wrote, and closes at E, the moment the screen capture stopped. A line the app logged at E or
  * later is not in the report, and one it logged before E is, however long its delivery took.
+ *
+ * S is the moment the first frame was presented, which is where the video starts, so that a line
+ * of the report and the video agree on what was on screen. A frame's presentation time is on the
+ * device's monotonic clock; it is mapped to the wall clock through the pair of clocks read when
+ * the recording started, and is then an estimate, which [startIsEstimated] says. When that mapping
+ * cannot be trusted, S is the wall clock at which the encoder gave the frame out instead, which
+ * is a little later, and the report names it among its gaps.
  */
 internal class ReportWindow(
     /** S, the first usable frame. */
     val startUtcMs: Long,
+    /** Whether [startUtcMs] is the first frame's presentation time mapped to the wall clock. */
+    val startIsEstimated: Boolean,
     /** E, the moment the capture stopped, or an estimate of it. */
     val stopUtcMs: Long,
     /** Whether [stopUtcMs] is an estimate, because Devin's process ended before the capture stopped. */
@@ -220,19 +229,23 @@ internal class ReportWindow(
 
     companion object {
         fun of(record: SessionRecord): ReportWindow {
-            val start = record.firstFrameUtcMs
+            // The presentation of the first frame, when the clocks agree on it; else the moment
+            // the encoder gave the frame out, which was kept before the clocks were.
+            val presented = record.firstFramePresentedUtcMs()
+            val start = presented
+                ?: record.firstFrameUtcMs
                 ?: record.recordingStartedAtUtcMs
                 ?: record.stopRequestedAtUtcMs
                 ?: record.requestedAtUtcMs
             val stop = record.captureStoppedAtUtcMs
             if (stop != null) {
-                return ReportWindow(start, maxOf(stop, start), stopIsEstimated = false, lastFrameUtcMs = record.lastFrameUtcMs)
+                return ReportWindow(start, presented != null, maxOf(stop, start), stopIsEstimated = false, lastFrameUtcMs = record.lastFrameUtcMs)
             }
             // Devin's process ended before the capture stopped. The last frame is the latest moment
             // the screen is known to have been captured, so the window ends there.
             val estimate = listOfNotNull(record.lastFrameUtcMs, record.stopRequestedAtUtcMs, record.recordingStartedAtUtcMs)
                 .maxOrNull() ?: start
-            return ReportWindow(start, maxOf(estimate, start), stopIsEstimated = true, lastFrameUtcMs = record.lastFrameUtcMs)
+            return ReportWindow(start, presented != null, maxOf(estimate, start), stopIsEstimated = true, lastFrameUtcMs = record.lastFrameUtcMs)
         }
     }
 }
@@ -730,6 +743,7 @@ internal class SessionReportBuilder(
         }
         gap(GAP_LINES_STILL_IN_TRANSIT)
         if (window.stopIsEstimated) gap(GAP_CAPTURE_STOP_ESTIMATED)
+        if (!window.startIsEstimated && record.firstFrameUtcMs != null) gap(GAP_FIRST_FRAME_TIME_FROM_ENCODER_OUTPUT)
         if (pending > 0) gap(GAP_REQUESTS_PENDING, pending)
         if (crossedStop > 0) gap(GAP_RESPONSE_AFTER_STOP_REDUCED, crossedStop)
         if (confirmed.any { FLAG_TIME_FROM_ROW_DATE in it.flags }) gap(GAP_REQUEST_TIME_FROM_ROW_DATE)
@@ -743,7 +757,7 @@ internal class SessionReportBuilder(
 
         return JSONObject().apply {
             put("format", REPORT_FORMAT)
-            put("format_version", 2)
+            put("format_version", 3)
             put("generated_at_utc_ms", System.currentTimeMillis())
             put("session", record.toJson())
             put("client", JSONObject().apply {
@@ -772,6 +786,9 @@ internal class SessionReportBuilder(
                 put("requested_at_utc_ms", record.requestedAtUtcMs)
                 put("recording_started_at_utc_ms", record.recordingStartedAtUtcMs)
                 put("first_frame_utc_ms", window.startUtcMs)
+                put("first_frame_is_estimated", window.startIsEstimated)
+                putOpt("first_frame_encoder_output_utc_ms", record.firstFrameUtcMs)
+                putOpt("last_frame_presented_utc_ms_estimated", record.lastFramePresentedUtcMs())
                 put("capture_stopped_at_utc_ms", window.stopUtcMs)
                 put("capture_stopped_is_estimated", window.stopIsEstimated)
                 putOpt("last_frame_utc_ms", window.lastFrameUtcMs)
@@ -780,22 +797,37 @@ internal class SessionReportBuilder(
                 put("late_delivery_wait_ms", BUILD_DELAY_AFTER_STOP_MS)
                 put("units", "Every time ending in _utc_ms is a wall-clock time in milliseconds since the epoch, on the device's clock. "
                     + "A frame's presentation time is on the monotonic clock of the device, which does not move when the wall clock is corrected.")
-                put("clock_mapping", "The wall clock and the monotonic clock are read together when the capture starts. "
-                    + "first_frame_utc_ms and capture_stopped_at_utc_ms are the first frame's presentation time and the capture-stop "
-                    + "monotonic time, each mapped to the wall clock through that pair.")
-                put("estimated_endpoints", if (window.stopIsEstimated) {
-                    "Devin's process ended before the capture stopped, so the capture-stop time is estimated as the latest of the last " +
-                        "frame and the requested stop. Lines the app logged between that moment and the end of the process may be missing."
+                put("clock_mapping", "The wall clock and the monotonic clock are read together when the recording starts. "
+                    + "A frame's presentation time is mapped to the wall clock through that pair, which gives an estimate: "
+                    + "first_frame_utc_ms is that estimate for the first frame when first_frame_is_estimated is true. "
+                    + "first_frame_encoder_output_utc_ms is the wall clock as read when the encoder gave that frame out, "
+                    + "and capture_stopped_at_utc_ms is the wall clock as read when the capture stopped.")
+                put("estimated_endpoints", if (window.stopIsEstimated || window.startIsEstimated) {
+                    listOfNotNull(
+                        "Devin's process ended before the capture stopped, so the capture-stop time is estimated as the latest of the last frame and the requested stop. Lines the app logged between that moment and the end of the process may be missing."
+                            .takeIf { window.stopIsEstimated },
+                        "The start of the window is the first frame's presentation time, mapped to the wall clock through the two clocks read when the recording started. A correction of the wall clock between that reading and the frame moves it by as much."
+                            .takeIf { window.startIsEstimated },
+                    ).joinToString(" ")
                 } else {
                     JSONObject.NULL
                 })
                 put("event_window_rule", "An event is in the report when the app logged it at or after first_frame_utc_ms and before capture_stopped_at_utc_ms. "
-                    + "Its offset is from the first frame.")
+                    + "Its offset is from the first frame, which is where the video starts.")
                 put("request_window_rule", "A request is in the report when it started before capture_stopped_at_utc_ms and ended after "
                     + "first_frame_utc_ms, or has not ended. Its times are its own, as the network writer stored them.")
                 put("accuracy", JSONObject().apply {
-                    put("first_frame", "The moment the encoder wrote the first frame, which is a little after that frame was on screen.")
-                    put("events", "The moment the app logged the line, on the device clock. It is not the moment Devin received it.")
+                    put("first_frame", if (window.startIsEstimated) {
+                        "The moment the first frame was presented, mapped to the wall clock. The video starts there."
+                    } else {
+                        "The moment the encoder gave the first frame out, which is after that frame was on screen."
+                    })
+                    put("encoder_lag", record.encoderLag?.toJson()?.apply {
+                        put("meaning", "For each frame the encoder wrote, the time from its presentation to the moment the encoder gave it out, "
+                            + "read on the monotonic clock. It is how far a frame of the video lags behind the screen, before the app's own drawing time.")
+                    } ?: JSONObject.NULL)
+                    put("events", "The moment the app logged the line, on the device clock. It is not the moment Devin received it, "
+                        + "and the frame that shows the line comes encoder_lag later at the least.")
                     put("requests", "The start and the wait for the response headers are measured by the app that made the request. "
                         + "A response whose body arrived after its headers ends, for this report, when the app last wrote the row.")
                 })
@@ -1171,6 +1203,7 @@ internal class SessionReportBuilder(
 
         private const val GAP_LINES_STILL_IN_TRANSIT = "LINES_STILL_IN_TRANSIT"
         private const val GAP_CAPTURE_STOP_ESTIMATED = "CAPTURE_STOP_ESTIMATED"
+        private const val GAP_FIRST_FRAME_TIME_FROM_ENCODER_OUTPUT = "FIRST_FRAME_TIME_FROM_ENCODER_OUTPUT"
         private const val GAP_REQUESTS_PENDING = "REQUESTS_PENDING"
         private const val GAP_RESPONSE_AFTER_STOP_REDUCED = "RESPONSE_AFTER_STOP_REDUCED"
         private const val GAP_REQUEST_TIME_FROM_ROW_DATE = "REQUEST_TIME_FROM_ROW_DATE"
@@ -1186,6 +1219,7 @@ internal class SessionReportBuilder(
             GAP_LINES_STILL_IN_TRANSIT to "Lines the app logged before the screen capture stopped can still be on their way to Devin when the report is built. " +
                 "The report waits ${BUILD_DELAY_AFTER_STOP_MS / 1_000} seconds for them; one that arrives later is missing.",
             GAP_CAPTURE_STOP_ESTIMATED to "Devin was stopped before the capture ended, so the end of the window is estimated. Lines logged after the last frame may be missing.",
+            GAP_FIRST_FRAME_TIME_FROM_ENCODER_OUTPUT to "The start of the window is the moment the encoder gave the first frame out, not the moment the frame was presented, because the two clocks of the recording do not agree or were not kept. It is a little later than the video starts, so the offsets of this report may be short by that much.",
             GAP_REQUESTS_PENDING to "These requests had no response when the report was built. Their end is unknown.",
             GAP_RESPONSE_AFTER_STOP_REDUCED to "These requests were answered when the screen capture had stopped or was stopping. The HAR keeps only their status and duration.",
             GAP_REQUEST_TIME_FROM_ROW_DATE to "At least one request has no start time of its own in its row, so the time the app wrote the row is used instead.",
@@ -1196,7 +1230,7 @@ internal class SessionReportBuilder(
                 "so the report cannot tell whether they belong to this run. They are counted and not listed.",
             GAP_ROWS_OF_OTHER_APPS_NOT_INCLUDED to "Other apps wrote this many lines in the same time. None of them is in this report.",
             GAP_ROWS_OF_OTHER_APPS_NOT_COUNTED to "The lines other apps wrote in the same time could not be counted.",
-            GAP_HOST_BUILD_LABEL_UNKNOWN to "The session was started from Devin, so the report does not know which build of the app was recorded; it holds the version of the installed package instead.",
+            GAP_HOST_BUILD_LABEL_UNKNOWN to "The installed app declares no build label in its manifest, as an older build does not, so the report does not know which build of the app was recorded; it holds the version of the installed package instead.",
             GAP_HOST_RUN_ID_UNKNOWN to "The session was started from Devin, so the report has no identifier of the app run that was recorded.",
         )
 

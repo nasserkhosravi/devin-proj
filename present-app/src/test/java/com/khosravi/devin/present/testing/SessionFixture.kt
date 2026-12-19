@@ -53,11 +53,13 @@ object SessionFixture {
         recordingStartedAtUtcMs = RECORDING_STARTED_AT_UTC_MS,
         recordingStartedNanos = 5_000_000_000L,
         firstFrameUtcMs = FIRST_FRAME_UTC_MS,
-        firstFramePtsUs = 1_000_000L,
+        // Presented 10 seconds after the recording started on the monotonic clock too, so that the
+        // first frame's presentation maps to FIRST_FRAME_UTC_MS: the video and the report agree.
+        firstFramePtsUs = 15_000_000L,
         captureStoppedAtUtcMs = captureStoppedAtUtcMs,
         captureStoppedNanos = captureStoppedAtUtcMs?.let { 5_000_000_000L + (it - RECORDING_STARTED_AT_UTC_MS) * 1_000L },
         lastFrameUtcMs = at(20),
-        lastFramePtsUs = 21_000_000L,
+        lastFramePtsUs = 35_000_000L,
         frameCount = 300,
         videoSizeBytes = 4_096L,
         videoClosed = true,

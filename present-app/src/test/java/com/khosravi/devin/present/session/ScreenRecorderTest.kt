@@ -154,6 +154,26 @@ class ScreenRecorderTest {
         assertEquals(1_000_000L, controller.session(sessionId)!!.firstFramePtsUs)
     }
 
+    @Test
+    fun `the recorder measures, for each frame, how long the encoder took with it`() {
+        val sessionId = recording()
+        capture = FakeScreenCapture()
+        recorderFor(sessionId)
+        capture.produce(FakeScreenCapture.FormatChanged)
+        // Stamped with the monotonic clock as they are given out, as a real encoder stamps a frame.
+        repeat(3) { capture.produce(FakeScreenCapture.Frame()) }
+        await { capture.written.takeIf { it.size == 3 } }
+
+        controller.requestStop(sessionId, StopReason.USER)
+        capture.produce(FakeScreenCapture.Frame(endOfStream = true))
+
+        val lag = ended(sessionId).encoderLag!!
+        assertEquals(4, lag.frames)
+        // Each frame was given out the moment it was presented, so no lag is measured beyond the reading's own precision.
+        assertTrue("The encoder's lag was $lag", lag.minMs >= 0L && lag.maxMs < 1_000L)
+        assertTrue(lag.minMs <= lag.p50Ms && lag.p50Ms <= lag.p95Ms && lag.p95Ms <= lag.maxMs)
+    }
+
     // --- What Android refuses ---
 
     @Test
@@ -274,7 +294,8 @@ private class FakeScreenCapture : ScreenCapture {
 
     object FormatChanged : Output
 
-    class Frame(val ptsUs: Long, val endOfStream: Boolean = false) : Output
+    /** A frame at [ptsUs]. Without one, the frame takes the monotonic clock as it is given out, as Android's encoder stamps it. */
+    class Frame(val ptsUs: Long? = null, val endOfStream: Boolean = false) : Output
 
     private val outputs = LinkedBlockingQueue<Output>()
     private var nextIndex = 0
@@ -306,7 +327,8 @@ private class FakeScreenCapture : ScreenCapture {
     override fun dequeueOutput(info: MediaCodec.BufferInfo, timeoutUs: Long): Int = when (val output = outputs.poll(timeoutUs, TimeUnit.MICROSECONDS)) {
         FormatChanged -> MediaCodec.INFO_OUTPUT_FORMAT_CHANGED
         is Frame -> {
-            info.set(0, 1_024, output.ptsUs, if (output.endOfStream) MediaCodec.BUFFER_FLAG_END_OF_STREAM else 0)
+            val ptsUs = output.ptsUs ?: (System.nanoTime() / 1_000)
+            info.set(0, 1_024, ptsUs, if (output.endOfStream) MediaCodec.BUFFER_FLAG_END_OF_STREAM else 0)
             nextIndex++
         }
         null -> MediaCodec.INFO_TRY_AGAIN_LATER
