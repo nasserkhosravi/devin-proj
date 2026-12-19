@@ -5,7 +5,7 @@ package com.khosravi.devin.shake
  *
  * A session that Devin started is reported once, with the state Devin gave it. A request that
  * Devin answered with an error is reported as [RequestRejected]: its [RequestRejected.status] is a
- * protocol status of `SessionContract`, never a session state.
+ * protocol status, named by the `STATUS_` constants of this class, never a session state.
  */
 sealed class DevinShakeEvent {
 
@@ -16,9 +16,10 @@ sealed class DevinShakeEvent {
     class SessionLaunched(val requestId: String, val sessionId: String?) : DevinShakeEvent()
 
     /**
-     * Devin answered a call with [status], and nothing was started or followed. With `OUTDATED`,
+     * Devin answered a call with [status], and nothing was started or followed. [status] is one of
+     * the protocol statuses, named by the `STATUS_` constants of [DevinShakeEvent]: with `OUTDATED`,
      * the installed Devin App speaks another version of the protocol; with `DUPLICATE`, another
-     * request or session is active.
+     * request or session is active. A status that is added later is reported as it is named.
      */
     class RequestRejected(val status: String, val detail: String?) : DevinShakeEvent()
 
@@ -55,5 +56,26 @@ sealed class DevinShakeEvent {
         /** Devin stopped answering while the session it started was followed. Detection is back,
          * and a new shake asks again. */
         const val REASON_SESSION_STATE_UNAVAILABLE = "session_state_unavailable"
+
+        // The protocol statuses, as [RequestRejected.status] reports them. A status that a later
+        // Devin App adds is reported as it is named.
+
+        /** The request reached Devin after the 10 seconds it is valid for. */
+        const val STATUS_EXPIRED = "EXPIRED"
+
+        /** Another request or session of this app is active, so Devin did not record this request. */
+        const val STATUS_DUPLICATE = "DUPLICATE"
+
+        /** The installed Devin App speaks another version of the protocol. Updating it is the fix. */
+        const val STATUS_OUTDATED = "OUTDATED"
+
+        /** Devin does not accept the host app as the caller of the request. */
+        const val STATUS_UNAUTHORIZED = "UNAUTHORIZED"
+
+        /** Devin has no record of the request it is asked about. */
+        const val STATUS_NOT_FOUND = "NOT_FOUND"
+
+        /** Devin could not read the request: a key is missing or has the wrong type. */
+        const val STATUS_INVALID_REQUEST = "INVALID_REQUEST"
     }
 }

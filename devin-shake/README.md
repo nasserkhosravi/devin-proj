@@ -55,7 +55,7 @@ the main thread:
 | `ShakeDetected` | A shake was recognized while an Activity of the host app was in the foreground. |
 | `SessionLaunched(requestId, sessionId)` | The Devin App accepted the request and its consent screen was opened. |
 | `SessionState(state)` | The session the request became moved to `state`, one of the session states below. Sent once per state. |
-| `RequestRejected(status, detail)` | The Devin App answered with a protocol status (`DUPLICATE`, `EXPIRED`, `OUTDATED`, `UNAUTHORIZED`, `INVALID_REQUEST`, `NOT_FOUND`, or one added later). No session was started. |
+| `RequestRejected(status, detail)` | The Devin App answered with a protocol status: one of the `STATUS_` constants of `DevinShakeEvent` (`DUPLICATE`, `EXPIRED`, `OUTDATED`, `UNAUTHORIZED`, `INVALID_REQUEST`, `NOT_FOUND`) or one added later, which is reported as it is named. No session was started. |
 | `Failed(reason, detail)` | The request could not lead to a recording. `reason` is one of the constants of `DevinShakeEvent`: `devin_not_installed`, `devin_outdated`, `request_failed`, `host_not_in_foreground`, `devin_activity_missing`, `devin_activity_restricted`, `no_accelerometer`, `session_state_unavailable`. |
 
 A session state and a protocol status are different things and are never reported as each other:
@@ -95,9 +95,10 @@ Both sides follow the same names, kept in `SessionContract` of this module and o
 | Cancel | `cancelSession` with `protocol_version`, `request_id` | `status` |
 
 Every key carries the prefix `devin.`. Status codes are `OK`, `EXPIRED`, `DUPLICATE`, `OUTDATED`,
-`UNAUTHORIZED`, `NOT_FOUND` and `INVALID_REQUEST`. Session states are `pending_consent`,
-`recording`, `finalizing`, `ready`, `incomplete` and `cancelled`. A status always comes in
-`devin.status`; a session state comes in `devin.session_state` and only with the status `OK`.
+`UNAUTHORIZED`, `NOT_FOUND` and `INVALID_REQUEST`; the module names every one but `OK` as a `STATUS_`
+constant of `DevinShakeEvent`. Session states are `pending_consent`, `recording`, `finalizing`,
+`ready`, `incomplete` and `cancelled`. A status always comes in `devin.status`; a session state
+comes in `devin.session_state` and only with the status `OK`.
 
 - A request is valid for 10 seconds, measured on the elapsed realtime clock that all processes on the device share.
 - The Devin App identifies the caller by its binder UID, and accepts it only when exactly one of the UID's packages is an app that has written logs to Devin before. Nothing in the request is trusted as identity.
