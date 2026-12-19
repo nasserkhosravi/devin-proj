@@ -238,16 +238,21 @@ internal class ReportWindow(
 }
 
 /** A network request of the client, as its row and the HAR entry in it describe it. */
-internal class ReportAttempt(
+internal data class ReportAttempt(
     val row: ReportRow,
     val entry: JSONObject?,
     val state: String,
     val startedAtUtcMs: Long,
     val endedAtUtcMs: Long?,
-    val flags: List<String>,
+    /** How the request's own times were read, and how it stands in the window once classified. */
+    val flags: List<String> = emptyList(),
 ) {
     val isPending: Boolean
         get() = state == SessionReportBuilder.STATE_PENDING
+
+    /** Whether the response came when the screen capture had stopped, so it is not what the tester saw. */
+    val answeredAfterStop: Boolean
+        get() = SessionReportBuilder.FLAG_CROSSED_STOP in flags
 }
 
 /** What the report of a session holds: read once, so the JSON and the HAR agree. */
@@ -590,6 +595,17 @@ internal class SessionReportBuilder(
             }
             confirmed += attempt
         }
+        // Each request is placed in the window once, here. The counts, the flags of the report
+        // and the HAR are read from this, so that they cannot disagree about a request.
+        val classified = confirmed.map { attempt ->
+            attempt.copy(
+                flags = attempt.flags + listOfNotNull(
+                    FLAG_PENDING.takeIf { attempt.isPending },
+                    FLAG_CROSSED_START.takeIf { attempt.startedAtUtcMs < window.startUtcMs },
+                    FLAG_CROSSED_STOP.takeIf { attempt.endedAtUtcMs != null && attempt.endedAtUtcMs >= window.stopUtcMs },
+                ),
+            )
+        }
         val counts = ReportSelection.Counts(
             eventsBeforeStart = eventsBeforeStart,
             eventsAtOrAfterStop = eventsAtOrAfterStop,
@@ -597,13 +613,13 @@ internal class SessionReportBuilder(
             attemptsStartedAtOrAfterStop = excluded.count { it.startedAtUtcMs >= window.stopUtcMs },
             pendingFromAnEarlierAppRun = pendingFromAnEarlierAppRun,
             pendingNotAttributed = pendingNotAttributed,
-            openAtFirstFrame = confirmed.count { it.row.id in snapshotRowIds },
+            openAtFirstFrame = classified.count { it.row.id in snapshotRowIds },
         )
         return ReportSelection(
             record,
             window,
             includedEvents,
-            confirmed,
+            classified,
             counts,
             appRunStartedAtUtcMs,
             snapshot?.takenAtUtcMs,
@@ -690,8 +706,8 @@ internal class SessionReportBuilder(
         val counts = selection.counts
         val confirmed = selection.attempts
         val pending = confirmed.count { it.isPending }
-        val crossedStart = confirmed.count { it.startedAtUtcMs < window.startUtcMs }
-        val crossedStop = confirmed.count { it.endedAtUtcMs != null && it.endedAtUtcMs >= window.stopUtcMs }
+        val crossedStart = confirmed.count { FLAG_CROSSED_START in it.flags }
+        val crossedStop = confirmed.count { it.answeredAfterStop }
 
         val eventsJson = JSONArray()
         selection.events.forEach { row ->
@@ -826,7 +842,7 @@ internal class SessionReportBuilder(
     private fun requestJson(attempt: ReportAttempt, window: ReportWindow): JSONObject {
         val response = attempt.entry?.optJSONObject("response")
         val requestPart = attempt.entry?.optJSONObject("request")
-        val flags = flagsOf(attempt, window)
+        val flags = attempt.flags
         return JSONObject().apply {
             put("row_id", attempt.row.id)
             put("method", requestPart?.optString("method"))
@@ -838,18 +854,16 @@ internal class SessionReportBuilder(
             put("offset_start_ms", attempt.startedAtUtcMs - window.startUtcMs)
             putOpt("offset_end_ms", attempt.endedAtUtcMs?.minus(window.startUtcMs))
             put("flags", JSONArray(flags))
-            put("response_in_har", if (FLAG_CROSSED_STOP in flags) "status_and_duration_only" else if (attempt.state == STATE_PENDING) "none" else "full")
-            attempt.row.meta?.optString(DevinHttpFlagsApi.KEY_SUMMERY_OF_ERROR)?.takeIf { it.isNotEmpty() }?.let { put("error_summary", it) }
+            put("response_in_har", if (attempt.answeredAfterStop) "status_and_duration_only" else if (attempt.isPending) "none" else "full")
+            // Why a request failed is part of its outcome: it belongs to a response that came after
+            // the stop as little as the response itself does.
+            if (!attempt.answeredAfterStop) errorSummaryOf(attempt)?.let { put("error_summary", it) }
         }
     }
 
-    /** How a request stands in the window: whether it was open at an edge of it, and whether it is still open now. */
-    private fun flagsOf(attempt: ReportAttempt, window: ReportWindow): List<String> = buildList {
-        addAll(attempt.flags)
-        if (attempt.isPending) add(FLAG_PENDING)
-        if (attempt.startedAtUtcMs < window.startUtcMs) add(FLAG_CROSSED_START)
-        if (attempt.endedAtUtcMs != null && attempt.endedAtUtcMs >= window.stopUtcMs) add(FLAG_CROSSED_STOP)
-    }
+    /** What the app's network writer noted of why a request failed, when it did. */
+    private fun errorSummaryOf(attempt: ReportAttempt): String? =
+        attempt.row.meta?.optString(DevinHttpFlagsApi.KEY_SUMMERY_OF_ERROR)?.takeIf { it.isNotEmpty() }
 
     // --- network.har ---
 
@@ -861,14 +875,15 @@ internal class SessionReportBuilder(
             // A network row that holds no request details is in the HAR as it is in the report.
             val entry = attempt.entry?.let { JSONObject(it.toString()) } ?: entryWithoutDetails(attempt)
             entry.put("pageref", pageId)
-            if (attempt.endedAtUtcMs != null && attempt.endedAtUtcMs >= selection.window.stopUtcMs) {
+            if (attempt.answeredAfterStop) {
                 // The response arrived when the capture had stopped, so it is not what the tester saw.
                 entry.put("response", statusOnlyResponse(entry.optJSONObject("response")))
             } else if (entry.isNull("response")) {
                 // HAR 1.2 requires a response object. Status 0 stands for none.
-                entry.put("response", noResponse(pending = attempt.state == STATE_PENDING))
+                entry.put("response", noResponse(pending = attempt.isPending))
             }
-            attempt.row.meta?.optString(DevinHttpFlagsApi.KEY_SUMMERY_OF_ERROR)?.takeIf { it.isNotEmpty() }?.let { entry.put("_error", it) }
+            // A failure that came with a response after the stop is left out, as the response is.
+            errorSummaryOf(attempt)?.takeUnless { attempt.answeredAfterStop }?.let { entry.put("_error", it) }
             attempt.endedAtUtcMs?.takeIf { FLAG_END_FROM_ROW_DATE in attempt.flags }?.let { end ->
                 // HAR has no field for an estimated end, so this is a Devin field on the entry.
                 val totalMs = end - attempt.startedAtUtcMs
@@ -878,7 +893,7 @@ internal class SessionReportBuilder(
             entry.put(
                 "comment",
                 "Devin session ${record.sessionId}, row ${attempt.row.id}: ${attempt.state}" +
-                    flagsOf(attempt, selection.window).joinToString("") { ", $it" },
+                    attempt.flags.joinToString("") { ", $it" },
             )
             entries.put(asHarEntry(entry))
         }
@@ -1016,15 +1031,21 @@ internal class SessionReportBuilder(
         )
     }
 
+    /**
+     * The response of a request that was answered after the screen capture stopped. The tester
+     * did not see it, so only its status is kept, with the neutral values that HAR 1.2 asks for
+     * in place of everything else: a reason phrase, headers, the type or the body of the content
+     * are all left out, whatever they were.
+     */
     private fun statusOnlyResponse(response: JSONObject?): JSONObject = JSONObject().apply {
         put("status", response?.optInt("status") ?: 0)
-        put("statusText", response?.optString("statusText") ?: "")
-        put("httpVersion", response?.optString("httpVersion") ?: "")
+        put("statusText", "")
+        put("httpVersion", "")
         put("cookies", JSONArray())
         put("headers", JSONArray())
         put("content", JSONObject().apply {
             put("size", 0)
-            put("mimeType", response?.optJSONObject("content")?.optString("mimeType") ?: "")
+            put("mimeType", "")
             put("comment", "Left out: the response arrived after the screen capture stopped")
         })
         put("redirectURL", "")
@@ -1144,7 +1165,7 @@ internal class SessionReportBuilder(
 
         internal const val FLAG_PENDING = "no_response_yet"
         private const val FLAG_CROSSED_START = "started_before_first_frame"
-        private const val FLAG_CROSSED_STOP = "answered_after_stop"
+        internal const val FLAG_CROSSED_STOP = "answered_after_stop"
         private const val FLAG_TIME_FROM_ROW_DATE = "time_from_row_date"
         private const val FLAG_END_FROM_ROW_DATE = "end_from_row_date"
 

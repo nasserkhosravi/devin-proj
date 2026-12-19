@@ -24,6 +24,10 @@ import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import java.util.TimeZone
 import java.util.zip.ZipFile
 
 /**
@@ -146,6 +150,69 @@ class SessionReportTest {
         assertEquals(0, entry.getJSONObject("response").getJSONArray("headers").length())
         assertEquals("status_and_duration_only", report.objects("requests").single().getString("response_in_har"))
     }
+
+    @Test
+    fun `a response that came after the stop leaves nothing but its status in the report or the HAR`() {
+        val stored = JSONObject()
+            .put("startedDateTime", isoAt(at(29)))
+            .put("time", 6_000L)
+            .put("request", JSONObject().put("method", "GET").put("url", JSONObject.quote("https://cab.snapp.passenger/api/request/102")).put("headers", JSONArray()))
+            .put("response", JSONObject()
+                .put("status", 503)
+                .put("statusText", "SENTINEL-status-text")
+                .put("httpVersion", "SENTINEL-http-version")
+                .put("headers", JSONArray().put(JSONObject().put("name", "Set-Cookie").put("value", "SENTINEL-header")))
+                .put("content", JSONObject().put("mimeType", "SENTINEL-mime").put("text", "SENTINEL-body")))
+            .put("timings", JSONObject().put("send", 0).put("wait", 6_000L).put("receive", 0))
+        source.requests = listOf(request(102, at(29), at(35), storedEntry = stored, errorText = "SENTINEL-error-summary"))
+
+        val report = builder.build(recorded())
+        val harText = store.harFile(ID).readText()
+        val entry = JSONObject(harText).getJSONObject("log").getJSONArray("entries").single()
+        val request = report.objects("requests").single()
+
+        // Status and duration are kept: the tester saw the request, and when it was answered.
+        assertEquals(503, entry.getJSONObject("response").getInt("status"))
+        assertEquals(6_000L, entry.getLong("time"))
+        assertEquals("status_and_duration_only", request.getString("response_in_har"))
+        // The request itself is kept, since the app made it while the screen was captured.
+        assertEquals("GET", entry.getJSONObject("request").getString("method"))
+        assertEquals(1, report.getJSONArray("requests").length())
+        assertEquals(1, report.getInt("counts", "requests_answered_after_stop"))
+        assertFalse(report.has("error_summary"))
+        assertFalse(entry.has("_error"))
+        // Nothing else of a response that came after the stop leaves Devin, under any member.
+        assertFalse("A value of the late response is in the report", report.toString().contains("SENTINEL-"))
+        assertFalse("A value of the late response is in the HAR", harText.contains("SENTINEL-"))
+    }
+
+    @Test
+    fun `a request that failed after the stop keeps its failure out, and one that failed before keeps it in`() {
+        source.requests = listOf(
+            request(102, at(29), at(35), failed = true, errorText = "SENTINEL-failure-after-the-stop"),
+            request(103, at(12), at(15), failed = true, errorText = "failure before the stop"),
+        )
+
+        val report = builder.build(recorded())
+        val harText = store.harFile(ID).readText()
+        val requests = report.objects("requests").associateBy { it.getLong("row_id") }
+
+        assertEquals("failure before the stop", requests.getValue(103L).getString("error_summary"))
+        val entries = JSONObject(harText).getJSONObject("log").getJSONArray("entries")
+        fun entryOf(rowId: Long): JSONObject = (0 until entries.length()).map { entries.getJSONObject(it) }.single { it.getString("comment").contains("row $rowId:") }
+        assertEquals("failure before the stop", entryOf(103L).getString("_error"))
+        assertFalse(requests.getValue(102L).has("error_summary"))
+        assertFalse(harText.contains("SENTINEL-"))
+        // Both are classified once, alike in the counts, the flags and the HAR.
+        assertEquals(listOf("answered_after_stop"), requests.getValue(102L).flags())
+        assertEquals(1, report.getInt("counts", "requests_answered_after_stop"))
+        assertTrue(entryOf(102L).getString("comment").contains("answered_after_stop"))
+        assertFalse(entryOf(102L).has("_error"))
+    }
+
+    private fun isoAt(utcMs: Long): String = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss.SSS'Z'", Locale.US).apply {
+        timeZone = TimeZone.getTimeZone("UTC")
+    }.format(Date(utcMs))
 
     @Test
     fun `a request without a response is in the HAR with no response of its own`() {
