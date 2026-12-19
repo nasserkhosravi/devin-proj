@@ -56,10 +56,16 @@ the main thread:
 | `SessionLaunched(requestId, sessionId)` | The Devin App accepted the request and its consent screen was opened. |
 | `SessionState(state)` | The session the request became moved to `state`, one of the session states below. Sent once per state. |
 | `RequestRejected(status, detail)` | The Devin App answered with a protocol status (`DUPLICATE`, `EXPIRED`, `OUTDATED`, `UNAUTHORIZED`, `INVALID_REQUEST`, `NOT_FOUND`, or one added later). No session was started. |
-| `Failed(reason, detail)` | The request could not lead to a recording. `reason` is one of the constants of `DevinShakeEvent`: `devin_not_installed`, `devin_outdated`, `request_failed`, `host_not_in_foreground`, `devin_activity_missing`, `no_accelerometer`, `session_state_unavailable`. |
+| `Failed(reason, detail)` | The request could not lead to a recording. `reason` is one of the constants of `DevinShakeEvent`: `devin_not_installed`, `devin_outdated`, `request_failed`, `host_not_in_foreground`, `devin_activity_missing`, `devin_activity_restricted`, `no_accelerometer`, `session_state_unavailable`. |
 
 A session state and a protocol status are different things and are never reported as each other:
 a status says what became of a request, a state says where a session is.
+
+When the Devin App accepted a request but its consent screen did not open, the module gives the
+request back and reports `devin_activity_missing` when there is no screen to open. When there is
+one but it refused to open, it reports `devin_activity_restricted`: Android does not let the host
+app start it, because it is not exported, is protected by a permission or is forbidden by a device
+policy, or it failed to open in another way.
 
 After a failure or a rejection the module waits 1.5 seconds, and after a `DUPLICATE` answer 3
 seconds, before another shake can send a request. A session that is still active, in any state,
@@ -96,5 +102,5 @@ Every key carries the prefix `devin.`. Status codes are `OK`, `EXPIRED`, `DUPLIC
 - A request is valid for 10 seconds, measured on the elapsed realtime clock that all processes on the device share.
 - The Devin App identifies the caller by its binder UID, and accepts it only when exactly one of the UID's packages is an app that has written logs to Devin before. Nothing in the request is trusted as identity.
 - The module checks the Devin App before it sends anything. A request is never sent to an app that only holds Devin's package name or provider authority.
-- A Devin App without the session provider or the consent screen is reported as `devin_outdated`, and nothing is sent to it. A Devin App of a later protocol answers `OUTDATED` with `devin.min_protocol_version` and `devin.max_protocol_version`; the module reports it as a rejection.
+- A Devin App without the session provider or the consent screen is reported as `devin_outdated`, and nothing is sent to it. The same goes for a consent screen that another app cannot open, because it is not exported, is disabled or is protected by a permission. A Devin App of a later protocol answers `OUTDATED` with `devin.min_protocol_version` and `devin.max_protocol_version`; the module reports it as a rejection.
 - A session state the module does not know is reported as it is named.

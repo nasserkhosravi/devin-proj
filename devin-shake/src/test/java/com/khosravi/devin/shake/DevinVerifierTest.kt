@@ -58,6 +58,33 @@ class DevinVerifierTest {
     }
 
     @Test
+    fun `the consent screen is not exported`() {
+        installDevin()
+        shadowOf(app.packageManager).addOrUpdateProvider(FakeDevinProvider.providerInfo(SessionContract.DEVIN_PACKAGE))
+        addConsentScreen { exported = false }
+
+        assertEquals(DevinShakeEvent.REASON_DEVIN_OUTDATED, verifier.unavailableReason())
+    }
+
+    @Test
+    fun `the consent screen is disabled`() {
+        installDevin()
+        shadowOf(app.packageManager).addOrUpdateProvider(FakeDevinProvider.providerInfo(SessionContract.DEVIN_PACKAGE))
+        addConsentScreen { enabled = false }
+
+        assertEquals(DevinShakeEvent.REASON_DEVIN_OUTDATED, verifier.unavailableReason())
+    }
+
+    @Test
+    fun `the consent screen is protected by a permission`() {
+        installDevin()
+        shadowOf(app.packageManager).addOrUpdateProvider(FakeDevinProvider.providerInfo(SessionContract.DEVIN_PACKAGE))
+        addConsentScreen { permission = "com.example.START_CONSENT_SCREEN" }
+
+        assertEquals(DevinShakeEvent.REASON_DEVIN_OUTDATED, verifier.unavailableReason())
+    }
+
+    @Test
     fun `Devin can take a session request`() {
         installDevin()
         shadowOf(app.packageManager).addOrUpdateProvider(FakeDevinProvider.providerInfo(SessionContract.DEVIN_PACKAGE))
@@ -70,11 +97,14 @@ class DevinVerifierTest {
         shadowOf(app.packageManager).installPackage(PackageInfo().apply { packageName = SessionContract.DEVIN_PACKAGE })
     }
 
-    private fun addConsentScreen() {
+    /** Declares the consent screen as exported, as the Devin App does, unless [declaration] changes it. */
+    private fun addConsentScreen(declaration: ActivityInfo.() -> Unit = {}) {
         shadowOf(app.packageManager).addOrUpdateActivity(
             ActivityInfo().apply {
                 packageName = SessionContract.DEVIN_PACKAGE
                 name = SessionContract.SESSION_ACTIVITY
+                exported = true
+                declaration()
             },
         )
     }

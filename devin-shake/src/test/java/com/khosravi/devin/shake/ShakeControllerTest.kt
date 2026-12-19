@@ -49,11 +49,11 @@ class ShakeControllerTest {
     class HostActivity : Activity() {
         val started = CopyOnWriteArrayList<Intent>()
 
-        /** Makes the next start fail, as when the activity that is started is gone. */
-        var failsToStart = false
+        /** Thrown by the next start, as when the screen that is started is gone or not allowed. */
+        var startFailure: RuntimeException? = null
 
         override fun startActivity(intent: Intent) {
-            if (failsToStart) throw ActivityNotFoundException(intent.component?.flattenToString())
+            startFailure?.let { throw it }
             started += intent
         }
     }
@@ -213,7 +213,7 @@ class ShakeControllerTest {
     @Test
     fun `an accepted request whose consent screen cannot open is cancelled off the main thread`() {
         resumeHost()
-        hostActivity.failsToStart = true
+        hostActivity.startFailure = ActivityNotFoundException("Devin's consent screen")
 
         shake()
         settle()
@@ -221,6 +221,57 @@ class ShakeControllerTest {
         assertEquals(listOf(DevinShakeEvent.REASON_DEVIN_ACTIVITY_MISSING), listener.failures.map { it.reason })
         assertRequestCancelled(provider.starts.single())
         assertTrue(listener.launches.isEmpty())
+    }
+
+    @Test
+    fun `an accepted request whose consent screen refuses to open is given back once, and a shake may ask again`() {
+        resumeHost()
+        hostActivity.startFailure = SecurityException("Permission Denial: starting the consent screen")
+
+        shake()
+        settle()
+
+        assertEquals(listOf(DevinShakeEvent.REASON_DEVIN_ACTIVITY_RESTRICTED), listener.failures.map { it.reason })
+        assertRequestCancelled(provider.starts.single())
+        assertTrue(listener.launches.isEmpty())
+        assertTrue("nothing is followed", provider.states.isEmpty())
+
+        hostActivity.startFailure = null
+        ShadowSystemClock.advanceBy(Duration.ofSeconds(2))
+        shake()
+        settle()
+
+        assertEquals("a new shake sends a new request", 2, provider.starts.size)
+        assertEquals(1, listener.launches.size)
+        assertEquals(1, hostActivity.started.size)
+        assertEquals("the refusal is reported once", 1, listener.failures.size)
+    }
+
+    @Test
+    fun `a consent screen that fails to open in another way is given back too`() {
+        resumeHost()
+        hostActivity.startFailure = IllegalStateException("The consent screen did not start")
+
+        shake()
+        settle()
+
+        assertEquals(listOf(DevinShakeEvent.REASON_DEVIN_ACTIVITY_RESTRICTED), listener.failures.map { it.reason })
+        assertRequestCancelled(provider.starts.single())
+        assertTrue(listener.launches.isEmpty())
+    }
+
+    @Test
+    fun `an accepted request is given back when the resumed Activity is finishing`() {
+        resumeHost()
+        hostActivity.finish()
+
+        shake()
+        settle()
+
+        assertEquals(listOf(DevinShakeEvent.REASON_HOST_NOT_IN_FOREGROUND), listener.failures.map { it.reason })
+        assertRequestCancelled(provider.starts.single())
+        assertTrue(listener.launches.isEmpty())
+        assertTrue("nothing is started from a finishing Activity", hostActivity.started.isEmpty())
     }
 
     // --- The session the request became ---
@@ -319,6 +370,8 @@ class ShakeControllerTest {
                 ActivityInfo().apply {
                     packageName = SessionContract.DEVIN_PACKAGE
                     name = SessionContract.SESSION_ACTIVITY
+                    // Other apps may start the screen, as the Devin App declares it.
+                    exported = true
                 },
             )
         }

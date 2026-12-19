@@ -172,13 +172,14 @@ internal class ShakeController(
         followedRequestId = requestId
         followedSinceElapsedMs = SystemClock.elapsedRealtime()
         mainHandler.post {
-            // The host lost the foreground on the way: Devin must not show its consent screen.
+            // The host lost the foreground on the way, or is losing it now: Devin must not show
+            // its consent screen. A finishing or destroyed Activity is no longer in the foreground.
             val activity = resumedActivity?.get()
-            if (resumedActivityCount.get() == 0 || activity == null) {
+            if (resumedActivityCount.get() == 0 || activity == null || activity.isFinishing || activity.isDestroyed) {
                 handler.post { abandon(requestId, DevinShakeEvent.REASON_HOST_NOT_IN_FOREGROUND) }
                 return@post
             }
-            try {
+            val reason = try {
                 activity.startActivity(Intent().apply {
                     component = SessionContract.SESSION_COMPONENT
                     putExtra(SessionContract.KEY_REQUEST_ID, requestId)
@@ -186,8 +187,23 @@ internal class ShakeController(
                     // leaves this app's task unchanged.
                     addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                 })
+                null
             } catch (exception: ActivityNotFoundException) {
-                handler.post { abandon(requestId, DevinShakeEvent.REASON_DEVIN_ACTIVITY_MISSING) }
+                DevinShakeEvent.REASON_DEVIN_ACTIVITY_MISSING
+            } catch (exception: SecurityException) {
+                // The consent screen exists, but Android does not let this app start it: it is not
+                // exported, it is protected by a permission, or a device policy forbids it.
+                Log.w(TAG, "The Devin consent screen is closed to this app", exception)
+                DevinShakeEvent.REASON_DEVIN_ACTIVITY_RESTRICTED
+            } catch (exception: RuntimeException) {
+                // A consent screen that fails to open for any other reason must not crash the host
+                // or leave the module disarmed. The screen exists and no permission stopped it, so
+                // it is the screen that refused to open.
+                Log.w(TAG, "The Devin consent screen did not open", exception)
+                DevinShakeEvent.REASON_DEVIN_ACTIVITY_RESTRICTED
+            }
+            if (reason != null) {
+                handler.post { abandon(requestId, reason) }
                 return@post
             }
             handler.post {

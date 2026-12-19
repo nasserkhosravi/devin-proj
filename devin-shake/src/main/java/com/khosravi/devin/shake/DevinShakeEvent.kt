@@ -45,6 +45,10 @@ sealed class DevinShakeEvent {
         /** Devin accepted the request, but its consent screen could not be opened. The request was given back. */
         const val REASON_DEVIN_ACTIVITY_MISSING = "devin_activity_missing"
 
+        /** Devin accepted the request, but its consent screen refused to open: Android does not let
+         * this app start it. The request was given back. */
+        const val REASON_DEVIN_ACTIVITY_RESTRICTED = "devin_activity_restricted"
+
         /** The device has no accelerometer, so it cannot report a shake. Reported once. */
         const val REASON_NO_ACCELEROMETER = "no_accelerometer"
 
