@@ -1,0 +1,81 @@
+package com.khosravi.devin.shake
+
+import android.app.Application
+import android.content.pm.ActivityInfo
+import android.content.pm.PackageInfo
+import androidx.test.core.app.ApplicationProvider
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
+import org.junit.Before
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.Shadows.shadowOf
+import org.robolectric.annotation.Config
+
+/** Which Devin App [DevinVerifier] lets a request through to. */
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [34])
+class DevinVerifierTest {
+
+    private lateinit var app: Application
+    private lateinit var verifier: DevinVerifier
+
+    @Before
+    fun setUp() {
+        app = ApplicationProvider.getApplicationContext()
+        verifier = DevinVerifier(app.packageManager)
+    }
+
+    @Test
+    fun `Devin is not installed`() {
+        assertEquals(DevinShakeEvent.REASON_DEVIN_NOT_INSTALLED, verifier.unavailableReason())
+    }
+
+    @Test
+    fun `Devin is installed but older than session recording`() {
+        installDevin()
+
+        assertEquals(DevinShakeEvent.REASON_DEVIN_OUTDATED, verifier.unavailableReason())
+    }
+
+    @Test
+    fun `the session provider belongs to another app`() {
+        installDevin()
+        shadowOf(app.packageManager).addOrUpdateProvider(FakeDevinProvider.providerInfo("com.example.somewhere.else"))
+        shadowOf(app.packageManager).addOrUpdateProvider(FakeDevinProvider.providerInfo(SessionContract.DEVIN_PACKAGE, "com.example.another"))
+        addConsentScreen()
+
+        assertEquals(DevinShakeEvent.REASON_DEVIN_OUTDATED, verifier.unavailableReason())
+    }
+
+    @Test
+    fun `Devin has the session provider but no consent screen`() {
+        installDevin()
+        shadowOf(app.packageManager).addOrUpdateProvider(FakeDevinProvider.providerInfo(SessionContract.DEVIN_PACKAGE))
+
+        assertEquals(DevinShakeEvent.REASON_DEVIN_OUTDATED, verifier.unavailableReason())
+    }
+
+    @Test
+    fun `Devin can take a session request`() {
+        installDevin()
+        shadowOf(app.packageManager).addOrUpdateProvider(FakeDevinProvider.providerInfo(SessionContract.DEVIN_PACKAGE))
+        addConsentScreen()
+
+        assertNull(verifier.unavailableReason())
+    }
+
+    private fun installDevin() {
+        shadowOf(app.packageManager).installPackage(PackageInfo().apply { packageName = SessionContract.DEVIN_PACKAGE })
+    }
+
+    private fun addConsentScreen() {
+        shadowOf(app.packageManager).addOrUpdateActivity(
+            ActivityInfo().apply {
+                packageName = SessionContract.DEVIN_PACKAGE
+                name = SessionContract.SESSION_ACTIVITY
+            },
+        )
+    }
+}

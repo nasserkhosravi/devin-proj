@@ -45,6 +45,8 @@ android {
 // so it never changes the host's resolved versions of Devin or OkHttp.
 dependencies {
     testImplementation(libs.junit)
+    testImplementation(libs.robolectric)
+    testImplementation(libs.androidx.test.core)
 }
 
 mavenPublishing {
