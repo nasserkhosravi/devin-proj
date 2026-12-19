@@ -332,8 +332,15 @@ class ShakeControllerTest {
         settle()
         provider.state = { null }
 
-        ShadowSystemClock.advanceBy(Duration.ofSeconds(31))
-        awaitEvent { listener.failures.any { it.reason == DevinShakeEvent.REASON_SESSION_STATE_UNAVAILABLE } }
+        // Each poll is 3 seconds after the one before it. The first poll Devin misses starts the
+        // count, so the follow ends with the eleventh, 30 seconds later.
+        repeat(10) { poll() }
+        assertTrue("the follow outlasts an outage shorter than 30 seconds", listener.failures.isEmpty())
+        shake()
+        assertEquals("the session is still followed, so the shake is ignored", 1, provider.starts.size)
+
+        poll()
+        assertEquals(listOf(DevinShakeEvent.REASON_SESSION_STATE_UNAVAILABLE), listener.failures.map { it.reason })
 
         provider.state = { FakeDevinProvider.sessionState("ready") }
         ShadowSystemClock.advanceBy(Duration.ofSeconds(2))
@@ -342,6 +349,70 @@ class ShakeControllerTest {
 
         assertEquals(2, provider.starts.size)
         assertEquals(2, listener.launches.size)
+    }
+
+    @Test
+    fun `one missed poll after a minute of answers does not end the follow`() {
+        resumeHost()
+        shake()
+        settle()
+
+        // Devin answers for a minute, then misses one poll.
+        repeat(20) { poll() }
+        provider.state = { null }
+        poll()
+        shake()
+        assertEquals("the session is still followed, so the shake is ignored", 1, provider.starts.size)
+        assertTrue(listener.failures.isEmpty())
+        assertTrue(listener.sessionStates.isEmpty())
+
+        // Devin answers again, and the follow goes on where it was.
+        provider.state = { FakeDevinProvider.sessionState("recording") }
+        poll()
+        shake()
+        assertEquals(1, provider.starts.size)
+        assertTrue(listener.failures.isEmpty())
+
+        provider.state = { FakeDevinProvider.sessionState("ready") }
+        poll()
+        assertEquals(listOf("ready"), listener.sessionStates.map { it.state })
+    }
+
+    @Test
+    fun `Devin that answers again after a few missed polls is still followed`() {
+        resumeHost()
+        shake()
+        settle()
+        provider.state = { null }
+        repeat(3) { poll() }
+
+        provider.state = { FakeDevinProvider.sessionState("recording") }
+        poll()
+        shake()
+        assertTrue(listener.failures.isEmpty())
+        assertEquals(1, provider.starts.size)
+
+        // A new outage is counted from its own first missed poll, not from the one before.
+        provider.state = { null }
+        repeat(10) { poll() }
+        assertTrue("the earlier missed polls do not count", listener.failures.isEmpty())
+
+        poll()
+        assertEquals(listOf(DevinShakeEvent.REASON_SESSION_STATE_UNAVAILABLE), listener.failures.map { it.reason })
+    }
+
+    @Test
+    fun `rapid shakes during a followed session send no second request`() {
+        resumeHost()
+        shake()
+        settle()
+
+        repeat(20) { poll() }
+        repeat(5) { shake() }
+
+        assertEquals(1, provider.starts.size)
+        assertEquals(1, hostActivity.started.size)
+        assertTrue(listener.failures.isEmpty())
     }
 
     @Test
@@ -399,6 +470,19 @@ class ShakeControllerTest {
     private fun shake() {
         controller.runOnThread { controller.onShake() }
         awaitController()
+    }
+
+    /**
+     * Moves the clock past the next poll of the session, 3 seconds as in the module, and waits for
+     * Devin to be asked once more. It fails when no poll follows, for example because the follow ended.
+     */
+    private fun poll() {
+        val asked = CountDownLatch(1)
+        val answer = provider.state
+        provider.state = { asked.countDown(); answer(it) }
+        ShadowSystemClock.advanceBy(Duration.ofSeconds(3))
+        assertTrue("Devin was not asked about the session again", asked.await(AWAIT_SECONDS, TimeUnit.SECONDS))
+        settle()
     }
 
     /** Runs what the controller posted to the main thread, then waits for what it posts back. */

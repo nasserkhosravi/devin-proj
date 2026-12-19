@@ -61,7 +61,9 @@ internal class ShakeController(
 
     /** The request of the last accepted shake, which is followed with `getSessionState`. */
     private var followedRequestId: String? = null
-    private var followedSinceElapsedMs = 0L
+
+    /** When Devin first left the question about the followed session unanswered, or `null` while it answers. */
+    private var unansweredSinceElapsedMs: Long? = null
     private var hostRunId: String? = null
 
     /** Does nothing outside the main process: a shake needs a resumed Activity of this app. */
@@ -170,7 +172,7 @@ internal class ShakeController(
 
     private fun onAccepted(requestId: String, sessionId: String?) {
         followedRequestId = requestId
-        followedSinceElapsedMs = SystemClock.elapsedRealtime()
+        unansweredSinceElapsedMs = null
         mainHandler.post {
             // The host lost the foreground on the way, or is losing it now: Devin must not show
             // its consent screen. A finishing or destroyed Activity is no longer in the foreground.
@@ -232,14 +234,24 @@ internal class ShakeController(
             fail(reason)
             return
         }
-        when (val answer = queryState(requestId)) {
+        val answer = queryState(requestId)
+        // An answer, a session state or a rejection, ends a stretch of unanswered polls, so the
+        // next stretch is counted from its own first poll.
+        if (answer != null) unansweredSinceElapsedMs = null
+        when (answer) {
             // Devin cannot be reached now. Ask again later, and stay disarmed meanwhile, but not
-            // forever: after SYNC_GIVE_UP_MS without an answer, a new shake may ask again.
-            null -> if (SystemClock.elapsedRealtime() - followedSinceElapsedMs >= SYNC_GIVE_UP_MS) {
-                followedRequestId = null
-                fail(DevinShakeEvent.REASON_SESSION_STATE_UNAVAILABLE)
-            } else {
-                scheduleSync()
+            // forever: once Devin has left the question unanswered for SYNC_GIVE_UP_MS in a row,
+            // a new shake may ask again.
+            null -> {
+                val now = SystemClock.elapsedRealtime()
+                val unansweredSince = unansweredSinceElapsedMs ?: now
+                unansweredSinceElapsedMs = unansweredSince
+                if (now - unansweredSince >= SYNC_GIVE_UP_MS) {
+                    followedRequestId = null
+                    fail(DevinShakeEvent.REASON_SESSION_STATE_UNAVAILABLE)
+                } else {
+                    scheduleSync()
+                }
             }
             // A protocol answer, such as `OUTDATED`, or `NOT_FOUND` when Devin has no record of the
             // request. There is no session to follow.
@@ -408,7 +420,7 @@ internal class ShakeController(
         /** Time to wait before asking Devin again whether the session is over. */
         private const val SYNC_INTERVAL_MS = 3_000L
 
-        /** How long Devin may leave the question about a session unanswered before the follow ends. */
+        /** How long Devin may leave the question about a session unanswered in a row before the follow ends. */
         private const val SYNC_GIVE_UP_MS = 30_000L
     }
 }
