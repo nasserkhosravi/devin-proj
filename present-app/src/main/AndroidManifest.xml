@@ -67,8 +67,10 @@
             android:name=".present.settings.SettingsActivity"
             android:exported="false" />
 
-        <!-- QA session recording. The consent screen is exported because a client app launches it
-             explicitly, with a request id that Devin has already accepted. -->
+        <!-- QA session recording. The request screen is exported because a client app launches it
+             explicitly, with the id of a request Devin has already accepted; it takes nothing else
+             and starts no session by itself. Starts from Devin itself go through its own screen,
+             which only Devin can open. -->
         <activity
             android:name=".session.SessionActivity"
             android:exported="false" />
@@ -79,6 +81,10 @@
             android:excludeFromRecents="true"
             android:taskAffinity=""
             android:launchMode="singleTop" />
+
+        <activity
+            android:name=".session.SessionStartActivity"
+            android:exported="false" />
 
         <service
             android:name=".session.RecordingService"

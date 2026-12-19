@@ -9,6 +9,7 @@ import android.os.Bundle
 import android.provider.Settings
 import android.widget.Toast
 import androidx.activity.compose.setContent
+import androidx.activity.OnBackPressedCallback
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Spacer
@@ -41,21 +42,37 @@ import com.khosravi.devin.present.uikit.layout.DevinScreen
 import com.khosravi.devin.present.uikit.theme.spacing
 
 /**
- * Devin's consent screen. A session request from a client app (a shake) opens Android's capture
- * prompt at once, with nothing in between. A session started from Devin's notification shows
- * what the tester needs to know first, and asks before the prompt opens.
+ * What Devin's two consent screens share: Android's capture prompt, what happens when it is
+ * answered, and the screen the tester sees while no prompt is open.
  *
- * The screen takes the request once, and only while it is valid, so launching it again with
- * the same request shows nothing. Android's permission is asked for on every start.
+ * A session is taken once, so the same request never asks twice. Android's permission is asked
+ * for on every start, since its answer counts for one capture only. When the screen is
+ * recreated while it is open, a rotation for example, its state is restored as it was: a prompt
+ * that was open still is, and its answer arrives here; a screen that waited for the tester's
+ * Start shows that again.
  */
-class SessionRequestActivity : BaseActivity() {
+abstract class SessionConsentActivity : BaseActivity() {
 
-    private val controller by lazy { SessionController.get(application as android.app.Application) }
+    protected val controller by lazy { SessionController.get(application as android.app.Application) }
 
     private var record by mutableStateOf<SessionRecord?>(null)
     private var appLabel by mutableStateOf("")
     private var notificationsEnabled by mutableStateOf(true)
-    private var waitingForConsent by mutableStateOf(false)
+
+    // Leaving the screen before Android's prompt opens gives the session back. While the prompt
+    // is open, back does nothing here: the prompt is Android's, and its answer ends this screen.
+    private val leaveScreenCallback = object : OnBackPressedCallback(true) {
+        override fun handleOnBackPressed() = cancel()
+    }
+
+    /** Whether Android's capture prompt is open. Back is ignored from the moment it is asked for. */
+    private val waitingForConsentState = mutableStateOf(false)
+    private var waitingForConsent: Boolean
+        get() = waitingForConsentState.value
+        set(promptIsOpen) {
+            waitingForConsentState.value = promptIsOpen
+            leaveScreenCallback.isEnabled = !promptIsOpen
+        }
 
     private val consentLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult(),
@@ -67,51 +84,38 @@ class SessionRequestActivity : BaseActivity() {
         ActivityResultContracts.RequestPermission(),
     ) { refreshNotificationState() }
 
+    /**
+     * The session to ask consent for, or `null` when there is nothing left to ask for. A screen
+     * that returns `null` says why before it does.
+     */
+    protected abstract fun takeSession(intent: Intent?): SessionRecord?
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         val restoredId = savedInstanceState?.getString(STATE_SESSION_ID)
         if (restoredId != null) {
-            // Recreated while Android's prompt was open (a rotation): keep waiting, never ask twice.
             val current = controller.session(restoredId)
             if (current?.state != SessionState.PENDING_CONSENT) {
                 finish()
                 return
             }
             record = current
-            waitingForConsent = true
+            waitingForConsent = savedInstanceState.getBoolean(STATE_WAITING_FOR_CONSENT)
         } else {
-            val clientId = intent?.getStringExtra(SessionContract.EXTRA_CLIENT_ID)
-            val taken = if (clientId != null) {
-                // Devin's "Record session" notification: the session is created here, for the app picked in Devin.
-                val created = controller.startFromDevin(clientId)
-                if (created == null) {
-                    // Another session is active: Devin allows one at a time.
-                    Toast.makeText(this, R.string.session_already_active, Toast.LENGTH_LONG).show()
-                    finish()
-                    return
-                }
-                controller.takeForConsent(requestId = null, sessionId = created.sessionId)
-            } else {
-                controller.takeForConsent(
-                    requestId = intent?.getStringExtra(SessionContract.KEY_REQUEST_ID),
-                    sessionId = intent?.getStringExtra(SessionContract.EXTRA_SESSION_ID),
-                )
-            }
+            val taken = takeSession(intent)
             if (taken == null) {
-                // Nothing is left to ask consent for: the request expired, was already used, or is unknown.
-                Toast.makeText(this, R.string.session_request_unavailable, Toast.LENGTH_LONG).show()
                 finish()
                 return
             }
             record = taken
             if (taken.source == SessionSource.SHAKE) {
                 // Record immediately: Android's prompt opens with no screen of Devin in between.
-                waitingForConsent = true
                 askForConsent()
             }
         }
         appLabel = clientLabel(record?.clientPackage.orEmpty())
         refreshNotificationState()
+        onBackPressedDispatcher.addCallback(this, leaveScreenCallback)
         setContent {
             DevinScreen {
                 SessionConsentScreen(
@@ -128,6 +132,7 @@ class SessionRequestActivity : BaseActivity() {
 
     override fun onSaveInstanceState(outState: Bundle) {
         outState.putString(STATE_SESSION_ID, record?.sessionId)
+        outState.putBoolean(STATE_WAITING_FOR_CONSENT, waitingForConsent)
         super.onSaveInstanceState(outState)
     }
 
@@ -218,6 +223,26 @@ class SessionRequestActivity : BaseActivity() {
 
     private companion object {
         private const val STATE_SESSION_ID = "session_id"
+        private const val STATE_WAITING_FOR_CONSENT = "waiting_for_consent"
+    }
+}
+
+/**
+ * The consent screen a client app opens, the one the `devin-shake` module names in the session
+ * contract. It is exported for that purpose and takes one thing: the id of a request that Devin
+ * has already accepted. It starts no session by itself. An id that is unknown, used, expired or
+ * empty shows nothing and starts nothing. Android's capture prompt opens at once.
+ */
+class SessionRequestActivity : SessionConsentActivity() {
+
+    override fun takeSession(intent: Intent?): SessionRecord? {
+        val requestId = intent?.getStringExtra(SessionContract.KEY_REQUEST_ID)?.takeIf { it.isNotBlank() }
+        val taken = if (requestId == null) null else controller.takeForConsent(requestId = requestId, sessionId = null)
+        if (taken == null) {
+            // Nothing is left to ask consent for: the request is unknown, was already used, or expired.
+            Toast.makeText(this, R.string.session_request_unavailable, Toast.LENGTH_LONG).show()
+        }
+        return taken
     }
 }
 

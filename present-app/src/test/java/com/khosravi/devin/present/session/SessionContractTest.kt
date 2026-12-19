@@ -1,32 +1,43 @@
 package com.khosravi.devin.present.session
 
 import android.app.Application
-import android.content.Context
+import android.content.pm.PackageInfo
 import android.os.Bundle
 import android.os.SystemClock
 import androidx.test.core.app.ApplicationProvider
-import com.khosravi.devin.present.data.AppPref
 import com.khosravi.devin.present.testing.DevinDbFixture
+import com.khosravi.devin.present.testing.MappedCallers
 import com.khosravi.devin.present.testing.ProviderFixture
 import com.khosravi.devin.present.testing.ProviderFixture.onWorker
+import com.khosravi.devin.present.testing.SessionFixture.CLIENT
+import com.khosravi.devin.present.testing.SessionFixture.CLIENT_UID
+import com.khosravi.devin.present.testing.SessionFixture.OTHER_CLIENT
+import com.khosravi.devin.present.testing.SessionFixture.OTHER_UID
+import com.khosravi.devin.present.testing.SessionFixture.UNKNOWN_UID
 import com.khosravi.devin.present.testing.SessionRequestFixture
 import com.khosravi.devin.present.testing.SessionRequestFixture.REQUEST_ID
+import com.khosravi.devin.read.DevinUriHelper
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
+import org.robolectric.Shadows.shadowOf
 import org.robolectric.shadows.ShadowSystemClock
 import java.time.Duration
 
 /**
  * The three methods of Devin's session provider, as the `devin-shake` module calls them:
- * `startSession`, `getSessionState` and `cancelSession`.
+ * `startSession`, `getSessionState` and `cancelSession`. Then the same sessions as Devin
+ * starts them itself, from its notification, where no request is read.
  *
- * A stand-in decides who is calling, because Robolectric cannot answer the package manager's
- * questions about certificates; that part is covered on a device. The sessions are stored in real
+ * Most cases name the app behind a UID through a stand-in resolver, which keeps them about the
+ * request and answer; the real resolver is checked against Robolectric's package manager in
+ * [the caller is the one registered client behind the UID]. The sessions are stored in real
  * files, and the list of registered clients comes from the real provider.
  */
 @RunWith(RobolectricTestRunner::class)
@@ -41,10 +52,7 @@ class SessionContractTest {
         ProviderFixture.register()
         ProviderFixture.putClient(app, CLIENT)
         ProviderFixture.putClient(app, OTHER_CLIENT)
-        controller = SessionController(
-            app,
-            ApprovedCallers(app, CLIENT_UID to CLIENT, OTHER_UID to OTHER_CLIENT),
-        )
+        controller = SessionController(app, MappedCallers(app, CLIENT_UID to CLIENT, OTHER_UID to OTHER_CLIENT))
     }
 
     @After
@@ -73,10 +81,53 @@ class SessionContractTest {
     // --- startSession ---
 
     @Test
-    fun `an unapproved caller is refused before its request is read`() {
+    fun `a caller that is no registered client is refused before its request is read`() {
         assertEquals(SessionContract.STATUS_UNAUTHORIZED, start(callingUid = UNKNOWN_UID).status())
         assertEquals(SessionContract.STATUS_UNAUTHORIZED, start(extras = null, callingUid = UNKNOWN_UID).status())
+        assertEquals(SessionContract.STATUS_UNAUTHORIZED, state(null, callingUid = UNKNOWN_UID).status())
+        assertEquals(SessionContract.STATUS_UNAUTHORIZED, cancel(null, callingUid = UNKNOWN_UID).status())
         assertTrue(sessions().isEmpty())
+    }
+
+    @Test
+    fun `the caller is the one registered client behind its UID`() {
+        // Devin's own resolver asks the package manager which packages share the UID.
+        shadowOf(app.packageManager).setPackagesForUid(CLIENT_UID, CLIENT)
+        shadowOf(app.packageManager).setPackagesForUid(OTHER_UID, OTHER_CLIENT, "com.khosravi.sample.other")
+        shadowOf(app.packageManager).setPackagesForUid(UNKNOWN_UID, "com.android.settings")
+        controller = SessionController(app)
+
+        assertEquals(SessionContract.STATUS_OK, start().status())
+        assertEquals(CLIENT, sessions().single().clientPackage)
+
+        // One registered client and one other app share a UID: the client is the caller.
+        assertEquals(SessionContract.STATUS_NOT_FOUND, state(SessionRequestFixture.reference(), callingUid = OTHER_UID).status())
+
+        // An app that never wrote to Devin is no client, whatever it says of itself.
+        assertEquals(SessionContract.STATUS_UNAUTHORIZED, start(callingUid = UNKNOWN_UID).status())
+        assertEquals(1, sessions().size)
+    }
+
+    @Test
+    fun `a UID shared by two registered clients is refused, since Devin cannot tell which is calling`() {
+        shadowOf(app.packageManager).setPackagesForUid(10_500, CLIENT, OTHER_CLIENT)
+        controller = SessionController(app)
+
+        assertEquals(SessionContract.STATUS_UNAUTHORIZED, start(callingUid = 10_500).status())
+        assertTrue(sessions().isEmpty())
+    }
+
+    @Test
+    fun `a caller that stopped being a client is refused`() {
+        shadowOf(app.packageManager).setPackagesForUid(CLIENT_UID, CLIENT)
+        controller = SessionController(app)
+        assertEquals(SessionContract.STATUS_OK, start().status())
+
+        // The tester removed the app's data in Devin: it is no longer a client.
+        ProviderFixture.onWorker { app.contentResolver.delete(DevinUriHelper.getClientListUri(), null, null) }
+        DevinDbFixture.resetSingleton()
+
+        assertEquals(SessionContract.STATUS_UNAUTHORIZED, state(SessionRequestFixture.reference()).status())
     }
 
     @Test
@@ -274,24 +325,68 @@ class SessionContractTest {
         assertEquals(StopReason.EXPIRED, record.stopReason)
     }
 
-    private companion object {
-        const val CLIENT = "cab.snapp.passenger"
-        const val CLIENT_UID = 10_123
-        const val OTHER_CLIENT = "com.khosravi.sample.devin"
-        const val OTHER_UID = 10_124
-        const val UNKNOWN_UID = 10_999
+    // --- Starts from Devin itself: its notification and its screen ---
+
+    /** The app as Devin's package manager would answer for it after an install. */
+    private fun installed(versionName: String, versionCode: Long) = PackageInfo().apply {
+        packageName = CLIENT
+        this.versionName = versionName
+        setLongVersionCode(versionCode)
     }
-}
 
-/**
- * Decides who is calling without the package manager, which Robolectric cannot ask about
- * certificates. Each UID stands for its package, as long as that package is a registered client.
- */
-private class ApprovedCallers(context: Context, vararg callers: Pair<Int, String>) :
-    SessionCallerResolver(context, AppPref(context)) {
+    @Test
+    fun `Devin starts a session for a registered client, with the version that is installed`() {
+        shadowOf(app.packageManager).installPackage(installed("16.2.1", 7_000L))
 
-    private val packages = callers.toMap()
+        val record = controller.startFromDevin(CLIENT)!!
 
-    override fun resolve(callingUid: Int, registeredClients: Set<String>): String? =
-        packages[callingUid]?.takeIf { it in registeredClients }
+        assertEquals(SessionSource.NOTIFICATION, record.source)
+        assertEquals(CLIENT, record.clientPackage)
+        assertNull(record.requestId)
+        assertEquals("16.2.1", record.hostVersionName)
+        assertEquals(7_000L, record.hostVersionCode)
+        // No request came, so nothing is known of the app's run, its build or the SDK.
+        assertNull(record.hostRunId)
+        assertNull(record.hostBuildLabel)
+        assertNull(record.sdkVersion)
+        assertEquals(SessionState.PENDING_CONSENT, record.state)
+        assertEquals(record, sessions().single())
+    }
+
+    @Test
+    fun `Devin starts no session for an app that is no client`() {
+        assertNull(controller.startFromDevin("com.khosravi.never.wrote.logs"))
+        assertTrue(sessions().isEmpty())
+    }
+
+    @Test
+    fun `Devin writes no version for a client that is not installed`() {
+        val record = controller.startFromDevin(OTHER_CLIENT)!!
+
+        assertNull(record.hostVersionName)
+        assertNull(record.hostVersionCode)
+    }
+
+    @Test
+    fun `Devin starts no second session while one is active`() {
+        controller.startFromDevin(CLIENT)
+
+        assertNull(controller.startFromDevin(OTHER_CLIENT))
+        // A request from a client app gives the same answer as while any other session is active.
+        assertEquals(SessionContract.STATUS_DUPLICATE, start().status())
+        assertEquals(1, sessions().size)
+        assertEquals(SessionSource.NOTIFICATION, sessions().single().source)
+    }
+
+    @Test
+    fun `the session Devin started waits for consent once, like a requested one`() {
+        val sessionId = controller.startFromDevin(CLIENT)!!.sessionId
+
+        val taken = controller.takeForConsent(requestId = null, sessionId = sessionId)
+
+        assertEquals(SessionState.PENDING_CONSENT, taken!!.state)
+        assertNotNull(taken.consentShownAtUtcMs)
+        // The consent screen takes it once: a second launch of it has nothing to show.
+        assertNull(controller.takeForConsent(requestId = null, sessionId = sessionId))
+    }
 }

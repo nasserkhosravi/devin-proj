@@ -7,9 +7,9 @@ import com.khosravi.devin.present.di.DaggerAppComponent
 import com.khosravi.devin.present.notification.LatestLogNotificationObserver
 import com.khosravi.devin.present.session.SessionController
 
-class PresentApplication : Application() {
+open class PresentApplication : Application() {
     lateinit var appComponent: AppComponent
-        private set
+        internal set
 
     private lateinit var latestLogNotificationObserver: LatestLogNotificationObserver
 

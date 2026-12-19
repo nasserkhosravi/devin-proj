@@ -20,6 +20,9 @@ class SessionStore(private val rootDir: File) {
 
     fun harFile(sessionId: String): File = File(sessionDir(sessionId), HAR_FILE_NAME)
 
+    /** Notes of the requests that were open when the first frame was written. It stays in Devin and is not shared. */
+    fun startSnapshotFile(sessionId: String): File = File(sessionDir(sessionId), START_SNAPSHOT_FILE_NAME)
+
     @Synchronized
     fun save(record: SessionRecord) {
         val dir = sessionDir(record.sessionId)
@@ -74,5 +77,6 @@ class SessionStore(private val rootDir: File) {
         private const val VIDEO_FILE_NAME = "screen.mp4"
         private const val REPORT_FILE_NAME = "report.json"
         private const val HAR_FILE_NAME = "network.har"
+        private const val START_SNAPSHOT_FILE_NAME = "pending_at_start.json"
     }
 }

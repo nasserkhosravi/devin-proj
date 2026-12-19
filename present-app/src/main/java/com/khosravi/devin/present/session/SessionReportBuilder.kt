@@ -12,6 +12,7 @@ import com.khosravi.devin.read.DevinUriHelper
 import com.khosravi.devin.write.okhttp.read.DevinHttpFlagsApi
 import com.khosravi.devin.write.room.LogTable
 import org.json.JSONArray
+import org.json.JSONException
 import org.json.JSONObject
 import java.io.BufferedOutputStream
 import java.io.File
@@ -24,29 +25,278 @@ import java.util.concurrent.TimeUnit
 import java.util.zip.ZipEntry
 import java.util.zip.ZipOutputStream
 
+/** One row of a client, as Devin's log store holds it. [date] is the time the app itself wrote the row. */
+internal class ReportRow(
+    val id: Long,
+    val tag: String?,
+    val value: String?,
+    val date: Long,
+    val meta: JSONObject?,
+    val typeId: String?,
+)
+
+/** Rows read from the log store, or the reason they could not be read. An error is never the same as no rows. */
+internal class RowRead(val rows: List<ReportRow>, val error: String?) {
+    companion object {
+        val EMPTY = RowRead(emptyList(), null)
+
+        fun failed(error: String) = RowRead(emptyList(), error)
+    }
+}
+
+/**
+ * Where the report reads the rows of one client. Devin reads its log store; a test supplies rows
+ * directly, so that the rules of the report can be checked without a device.
+ */
+internal interface SessionLogSource {
+    /** Lines of the client, other than network rows, that it wrote in `[fromUtcMs, toUtcMs)`. */
+    fun readEvents(clientPackage: String, fromUtcMs: Long, toUtcMs: Long): RowRead
+
+    /**
+     * Network rows of the client that it last wrote at or after [writtenSinceUtcMs], and the rows
+     * named in [alsoRowIds] whatever their time. With [pendingOnly], only rows without an answer.
+     */
+    fun readAttempts(clientPackage: String, writtenSinceUtcMs: Long, alsoRowIds: List<Long>, pendingOnly: Boolean): RowRead
+
+    /**
+     * The time the app wrote its latest "SessionStart" line, which is when its current process
+     * started, or `null` when it wrote none or the store cannot be read.
+     */
+    fun readAppRunStartedAtUtcMs(clientPackage: String): Long?
+
+    /** How many rows other clients wrote in `[fromUtcMs, toUtcMs)`, or `null` when they could not be counted. */
+    fun countRowsOfOtherClients(clientPackage: String, fromUtcMs: Long, toUtcMs: Long): Int?
+}
+
+/** The log store of Devin, read through its provider. */
+internal class StoreLogSource(private val context: Context) : SessionLogSource {
+
+    override fun readEvents(clientPackage: String, fromUtcMs: Long, toUtcMs: Long): RowRead = query(
+        clientPackage,
+        "(${LogTable.COLUMN_TYPE_ID} IS NULL OR ${LogTable.COLUMN_TYPE_ID} <> ?)" +
+            " AND ${LogTable.COLUMN_DATE} >= ? AND ${LogTable.COLUMN_DATE} < ?",
+        arrayOf(DevinHttpFlagsApi.TYPE_ID, fromUtcMs.toString(), toUtcMs.toString()),
+        sortOrder = ORDER_BY_DATE,
+    )
+
+    override fun readAttempts(clientPackage: String, writtenSinceUtcMs: Long, alsoRowIds: List<Long>, pendingOnly: Boolean): RowRead {
+        val selection = StringBuilder("${LogTable.COLUMN_TYPE_ID} = ? AND (${LogTable.COLUMN_DATE} >= ?")
+        val args = arrayListOf(DevinHttpFlagsApi.TYPE_ID, writtenSinceUtcMs.toString())
+        if (alsoRowIds.isNotEmpty()) {
+            // Row ids are Devin's own numbers, never text from a client.
+            selection.append(" OR ${LogTable.COLUMN_ID} IN (${alsoRowIds.joinToString(",")})")
+        }
+        selection.append(")")
+        if (pendingOnly) {
+            // The writer keeps the state of a request in its row as "status_type"; 3 is a request without an answer.
+            selection.append(" AND ${LogTable.COLUMN_META} LIKE ?")
+            args += "%\"${DevinHttpFlagsApi.KEY_STATUS_TYPE}\":${DevinLogFlagsApi.IN_PROGRESS}%"
+        }
+        return query(clientPackage, selection.toString(), args.toTypedArray(), sortOrder = ORDER_BY_DATE)
+    }
+
+    override fun readAppRunStartedAtUtcMs(clientPackage: String): Long? {
+        // The newest of the app's "SessionStart" lines tells when its current process began.
+        val read = query(
+            clientPackage,
+            "${LogTable.COLUMN_TAG} = ?",
+            arrayOf(DevinLogFlagsApi.TAG_SESSION_START),
+            sortOrder = "${LogTable.COLUMN_DATE} DESC, ${LogTable.COLUMN_ID} DESC",
+        )
+        // A marker that cannot be read leaves the run unknown; the report says so.
+        return read.rows.firstOrNull()?.date
+    }
+
+    override fun countRowsOfOtherClients(clientPackage: String, fromUtcMs: Long, toUtcMs: Long): Int? {
+        // A raw query of the provider is not limited to the client in its URI, so the client is a condition here.
+        val selection = "${LogTable.COLUMN_CLIENT_ID} = ? AND ${LogTable.COLUMN_DATE} >= ? AND ${LogTable.COLUMN_DATE} < ?"
+        val others = ClientContentProvider.getClientList(context).map { it.packageId }.filter { it != clientPackage }
+        var total = 0
+        for (other in others) {
+            val count = try {
+                context.contentResolver.query(
+                    DevinUriHelper.getLogListUri(other, isRawQuery = true),
+                    arrayOf("COUNT(*)"),
+                    selection,
+                    arrayOf(other, fromUtcMs.toString(), toUtcMs.toString()),
+                    null,
+                )?.use { cursor -> if (cursor.moveToFirst()) cursor.getInt(0) else 0 }
+            } catch (exception: Exception) {
+                Log.w(TAG, "Rows of another app could not be counted", exception)
+                null
+            }
+            // One app that cannot be read makes the total unknown: a smaller number would be wrong.
+            if (count == null) return null
+            total += count
+        }
+        return total
+    }
+
+    /**
+     * Rows of [clientPackage] only. The provider takes the selection of a raw query as it is and does
+     * not limit it to the client named in the URI, so the client is the first condition.
+     */
+    private fun query(clientPackage: String, selection: String, args: Array<String>, sortOrder: String?): RowRead {
+        val cursor = try {
+            context.contentResolver.query(
+                DevinUriHelper.getLogListUri(clientPackage, isRawQuery = true),
+                PROJECTION,
+                "${LogTable.COLUMN_CLIENT_ID} = ? AND ($selection)",
+                arrayOf(clientPackage) + args,
+                sortOrder,
+            )
+        } catch (exception: Exception) {
+            Log.e(TAG, "Rows of $clientPackage could not be read", exception)
+            null
+        } ?: return RowRead.failed("Devin's log store did not answer")
+        return try {
+            cursor.use { readRows(it) }
+        } catch (exception: Exception) {
+            Log.e(TAG, "Rows of $clientPackage could not be read", exception)
+            RowRead.failed("A row of the log store could not be read: ${exception.message}")
+        }
+    }
+
+    private fun readRows(cursor: Cursor): RowRead {
+        val idColumn = cursor.getColumnIndexOrThrow(LogTable.COLUMN_ID)
+        val tagColumn = cursor.getColumnIndexOrThrow(LogTable.COLUMN_TAG)
+        val valueColumn = cursor.getColumnIndexOrThrow(LogTable.COLUMN_VALUE)
+        val dateColumn = cursor.getColumnIndexOrThrow(LogTable.COLUMN_DATE)
+        val metaColumn = cursor.getColumnIndexOrThrow(LogTable.COLUMN_META)
+        val typeColumn = cursor.getColumnIndexOrThrow(LogTable.COLUMN_TYPE_ID)
+        val rows = ArrayList<ReportRow>(cursor.count)
+        while (cursor.moveToNext()) {
+            val meta = cursor.getStringOrNull(metaColumn)?.let { text ->
+                try {
+                    JSONObject(text)
+                } catch (exception: Exception) {
+                    null
+                }
+            }
+            rows += ReportRow(
+                id = cursor.getLong(idColumn),
+                tag = cursor.getStringOrNull(tagColumn),
+                value = cursor.getStringOrNull(valueColumn),
+                date = cursor.getLong(dateColumn),
+                meta = meta,
+                typeId = cursor.getStringOrNull(typeColumn),
+            )
+        }
+        return RowRead(rows, null)
+    }
+
+    private companion object {
+        private const val TAG = "DevinSessionSource"
+
+        /** Lines in the order the app wrote them; the row id breaks a tie. */
+        private const val ORDER_BY_DATE = "${LogTable.COLUMN_DATE} ASC, ${LogTable.COLUMN_ID} ASC"
+
+        private val PROJECTION = arrayOf(
+            LogTable.COLUMN_ID,
+            LogTable.COLUMN_TAG,
+            LogTable.COLUMN_VALUE,
+            LogTable.COLUMN_DATE,
+            LogTable.COLUMN_META,
+            LogTable.COLUMN_TYPE_ID,
+        )
+    }
+}
+
+/**
+ * The report window of one session, on the wall clock. It opens at S, the first frame the encoder
+ * wrote, and closes at E, the moment the screen capture stopped. A line the app logged at E or
+ * later is not in the report, and one it logged before E is, however long its delivery took.
+ */
+internal class ReportWindow(
+    /** S, the first usable frame. */
+    val startUtcMs: Long,
+    /** E, the moment the capture stopped, or an estimate of it. */
+    val stopUtcMs: Long,
+    /** Whether [stopUtcMs] is an estimate, because Devin's process ended before the capture stopped. */
+    val stopIsEstimated: Boolean,
+    val lastFrameUtcMs: Long?,
+) {
+    fun contains(utcMs: Long): Boolean = utcMs >= startUtcMs && utcMs < stopUtcMs
+
+    companion object {
+        fun of(record: SessionRecord): ReportWindow {
+            val start = record.firstFrameUtcMs
+                ?: record.recordingStartedAtUtcMs
+                ?: record.stopRequestedAtUtcMs
+                ?: record.requestedAtUtcMs
+            val stop = record.captureStoppedAtUtcMs
+            if (stop != null) {
+                return ReportWindow(start, maxOf(stop, start), stopIsEstimated = false, lastFrameUtcMs = record.lastFrameUtcMs)
+            }
+            // Devin's process ended before the capture stopped. The last frame is the latest moment
+            // the screen is known to have been captured, so the window ends there.
+            val estimate = listOfNotNull(record.lastFrameUtcMs, record.stopRequestedAtUtcMs, record.recordingStartedAtUtcMs)
+                .maxOrNull() ?: start
+            return ReportWindow(start, maxOf(estimate, start), stopIsEstimated = true, lastFrameUtcMs = record.lastFrameUtcMs)
+        }
+    }
+}
+
+/** A network request of the client, as its row and the HAR entry in it describe it. */
+internal class ReportAttempt(
+    val row: ReportRow,
+    val entry: JSONObject?,
+    val state: String,
+    val startedAtUtcMs: Long,
+    val endedAtUtcMs: Long?,
+    val flags: List<String>,
+) {
+    val isPending: Boolean
+        get() = state == SessionReportBuilder.STATE_PENDING
+}
+
+/** What the report of a session holds: read once, so the JSON and the HAR agree. */
+internal class ReportSelection(
+    val record: SessionRecord,
+    val window: ReportWindow,
+    val events: List<ReportRow>,
+    val attempts: List<ReportAttempt>,
+    val counts: Counts,
+    val appRunStartedAtUtcMs: Long?,
+    val snapshotTakenAtUtcMs: Long?,
+    val rowsOfOtherApps: Int?,
+) {
+    class Counts(
+        val eventsBeforeStart: Int,
+        val eventsAtOrAfterStop: Int,
+        val attemptsEndedAtOrBeforeStart: Int,
+        val attemptsStartedAtOrAfterStop: Int,
+        val pendingFromAnEarlierAppRun: Int,
+        val pendingNotAttributed: Int,
+        val openAtFirstFrame: Int,
+    )
+}
+
 /**
  * Builds the report of one finished session from the rows that the client app wrote to Devin's
  * log store:
  *
- * - `report.json`: the times of the session, the selected events and requests with their offsets
- *   from the first video frame, and what the report cannot tell;
- * - `network.har`: one HAR entry per selected request, as the network writer stored it;
+ * - `report.json`: the times of the session, and the events and requests of the window with their
+ *   offsets from the first video frame;
+ * - `network.har`: one HAR entry per request of the window, as the network writer stored it;
  * - a ZIP with these two files and the video, which the tester can share.
  *
- * Events are selected by the time Devin received the row (`_date`), because a line carries no
- * other time. A line that arrives within [LATE_GRACE_MS] after the last frame is kept and marked
- * as late: it may have happened before the recording stopped. Requests are selected by their own
- * start and end times, which the network writer stores with each request. The stored duration of a
- * response ends when its headers arrived, so a response whose body arrived later ends, for the
- * report, when Devin received its row.
+ * The window runs from the first frame (S) to the moment the capture stopped (E). Events are
+ * placed by the time the app itself logged them, which is what the store holds for a line, and
+ * requests by their own start and end times. Both clocks are the one clock of the device. The
+ * report is built some seconds after E, so that lines the app logged before E but had not yet
+ * sent still arrive; E itself never moves.
  *
- * Only rows of the session's client are read. The report counts how many rows other clients wrote
- * in the same time, and holds none of them.
+ * Only rows of the session's client are read, and only rows inside the window are written to the
+ * report. Rows outside it are counted, and nothing else is kept of them: not their text, their
+ * URLs, their errors, nor the names of other apps.
  */
 internal class SessionReportBuilder(
     private val context: Context,
     private val store: SessionStore,
-    private val onBuilt: (SessionRecord) -> Unit,
+    private val onBuilt: (String) -> Unit,
+    private val onFailed: (String, String) -> Unit,
+    private val logSource: SessionLogSource = StoreLogSource(context),
 ) {
 
     private val executor: ScheduledExecutorService = Executors.newSingleThreadScheduledExecutor { runnable ->
@@ -58,37 +308,70 @@ internal class SessionReportBuilder(
         executor.schedule({ buildInBackground(sessionId) }, delayMs, TimeUnit.MILLISECONDS)
     }
 
+    /** Builds the report now, for a session whose late lines arrived long ago or never will. */
+    fun buildNow(sessionId: String) = buildLater(sessionId, 0)
+
     private fun buildInBackground(sessionId: String) {
         try {
             val record = store.load(sessionId) ?: return
-            if (!record.state.isOver || record.state == SessionState.CANCELLED) return
             build(record)
-            onBuilt(record)
+            onBuilt(sessionId)
         } catch (exception: Exception) {
-            // The session keeps its video; Devin's screen says that the report is missing.
+            // Nothing of a failed build is published. The session keeps its video, and its record says why it has no report.
             Log.e(TAG, "The report of session $sessionId could not be built", exception)
+            onFailed(sessionId, exception.message ?: exception.javaClass.simpleName)
         }
     }
 
-    /** Writes `report.json` and `network.har` into the session's folder. Call off the main thread. */
+    /**
+     * Notes the requests of the client that had no answer when the first frame was written. A
+     * request that was already open at S, and is still open when the report is built, may have
+     * been left behind by an earlier run of the app. It runs on the report thread and returns at once.
+     */
+    fun snapshotLater(record: SessionRecord) {
+        val sessionId = record.sessionId
+        val clientPackage = record.clientPackage
+        val firstFrameUtcMs = record.firstFrameUtcMs ?: return
+        executor.execute {
+            try {
+                takeStartSnapshot(sessionId, clientPackage, firstFrameUtcMs)
+            } catch (exception: Exception) {
+                // The report is built without the snapshot and says so.
+                Log.w(TAG, "The requests open at the first frame could not be noted", exception)
+            }
+        }
+    }
+
+    private fun takeStartSnapshot(sessionId: String, clientPackage: String, firstFrameUtcMs: Long) {
+        val file = store.startSnapshotFile(sessionId)
+        // The snapshot is taken once: a second call must not move it away from the first frame.
+        if (file.exists()) return
+        val read = logSource.readAttempts(clientPackage, Long.MIN_VALUE, emptyList(), pendingOnly = true)
+        if (read.error != null) throw IllegalStateException(read.error)
+        val attempts = read.rows.map(::readAttempt).distinctBy { it.row.id }
+        val json = JSONObject()
+            .put("taken_at_utc_ms", firstFrameUtcMs)
+            .put("attempts", JSONArray(attempts.map { attempt ->
+                JSONObject().put("row_id", attempt.row.id).putOpt("started_at_utc_ms", attempt.startedAtUtcMs.takeIf { it > 0L })
+            }))
+        writeAtomically(file, json.toString(2))
+    }
+
+    /** Reads `report.json` and `network.har` into the session's folder. Call off the main thread. */
     @Synchronized
     fun build(record: SessionRecord): JSONObject {
-        val startMs = recordingStartMs(record)
-        val endMs = recordingEndMs(record)
-        val events = selectEvents(record.clientPackage, startMs, endMs)
-        val requests = selectRequests(record.clientPackage, startMs, endMs)
-        val otherClientRows = countRowsOfOtherClients(record.clientPackage, startMs, endMs)
-
-        val report = buildReport(record, startMs, endMs, events, requests, otherClientRows)
-        writeAtomically(store.reportFile(record.sessionId), report.toString(2))
-        writeAtomically(store.harFile(record.sessionId), buildHar(record, startMs, requests).toString(2))
-        return report
+        val selection = select(record)
+        val report = buildReport(selection).toString(2)
+        val har = buildHar(selection).toString(2)
+        publish(record.sessionId, report, har, selection.attempts.size)
+        return JSONObject(report)
     }
 
     /** Puts the report and the video of [record] in one ZIP in Devin's cache folder. Call off the main thread. */
     @Synchronized
     fun zip(record: SessionRecord): File {
         val zipFile = context.tmpFileForCache(zipFileName(record.sessionId))
+        // Only these three files leave Devin: nothing else of the session's folder is shared.
         val wanted = if (record.hasVideo) ZIP_CONTENT + VIDEO_FILE else ZIP_CONTENT
         ZipOutputStream(BufferedOutputStream(zipFile.outputStream())).use { zip ->
             store.sessionDir(record.sessionId).listFiles().orEmpty()
@@ -112,54 +395,106 @@ internal class SessionReportBuilder(
 
     // --- Selection ---
 
-    private class Row(val id: Long, val tag: String?, val value: String?, val date: Long, val meta: JSONObject?, val typeId: String?)
-
-    private class SelectedRequest(
-        val row: Row,
-        val entry: JSONObject?,
-        val state: String,
-        val startedAtUtcMs: Long,
-        val endedAtUtcMs: Long?,
-        val classification: String,
-        val flags: List<String>,
-    )
-
-    /** Every line of the client received around the recording, each with where it falls relative to the window. */
-    private fun selectEvents(clientId: String, startMs: Long, endMs: Long): List<Pair<Row, String>> =
-        query(
-            clientId,
-            "(${LogTable.COLUMN_TYPE_ID} IS NULL OR ${LogTable.COLUMN_TYPE_ID} <> ?) AND ${LogTable.COLUMN_DATE} >= ? AND ${LogTable.COLUMN_DATE} < ?",
-            arrayOf(
-                DevinHttpFlagsApi.TYPE_ID,
-                (startMs - EXCLUDED_MARGIN_MS).toString(),
-                (endMs + LATE_GRACE_MS + EXCLUDED_MARGIN_MS).toString(),
-            ),
-        ).map { row ->
-            // Devin stores one time per line: when it received the row.
-            val classification = when {
-                row.date < startMs -> BEFORE_START
-                row.date < endMs -> IN_WINDOW
-                row.date < endMs + LATE_GRACE_MS -> LATE_UNVERIFIED
-                else -> AFTER_STOP
-            }
-            row to classification
+    /** Reads the rows of the session's client once and decides what the report holds. */
+    private fun select(record: SessionRecord): ReportSelection {
+        val window = ReportWindow.of(record)
+        val eventRead = logSource.readEvents(record.clientPackage, window.startUtcMs - EVENT_MARGIN_MS, window.stopUtcMs + EVENT_MARGIN_MS)
+        val snapshot = readStartSnapshot(record.sessionId)
+        val attemptRead = logSource.readAttempts(record.clientPackage, window.startUtcMs - REQUEST_LOOKBACK_MS, snapshot?.rowIds.orEmpty(), pendingOnly = false)
+        val readFailure = listOfNotNull(
+            eventRead.error?.let { "The log lines of the app could not be read: $it" },
+            attemptRead.error?.let { "The network requests of the app could not be read: $it" },
+        )
+        // A store that cannot be read is not a session without events. No report is published then.
+        if (readFailure.isNotEmpty()) throw LogReadException(readFailure.joinToString("; "))
+        val appRunStartedAtUtcMs = note("The start of the app's current run could not be read") {
+            logSource.readAppRunStartedAtUtcMs(record.clientPackage)
+        }
+        // The lines of other apps are only noted, to explain what the report leaves out. When they
+        // cannot be counted the report is built without the number and says so.
+        val rowsOfOtherClients = note("The lines of other apps could not be counted") {
+            logSource.countRowsOfOtherClients(record.clientPackage, window.startUtcMs, window.stopUtcMs)
         }
 
-    /** Every request of the client whose row was received from one hour before the recording on. */
-    private fun selectRequests(clientId: String, startMs: Long, endMs: Long): List<SelectedRequest> =
-        query(
-            clientId,
-            "${LogTable.COLUMN_TYPE_ID} = ? AND ${LogTable.COLUMN_DATE} >= ?",
-            arrayOf(DevinHttpFlagsApi.TYPE_ID, (startMs - REQUEST_LOOKBACK_MS).toString()),
-        ).map { classifyRequest(it, startMs, endMs) }
+        val events = eventRead.rows
+            .distinctBy { it.id }
+            .sortedWith(compareBy({ it.date }, { it.id }))
+        val eventsBeforeStart = events.count { it.date < window.startUtcMs }
+        val eventsAtOrAfterStop = events.count { it.date >= window.stopUtcMs }
+        val includedEvents = events.filter { window.contains(it.date) }
+
+        // One row is one attempt: the writer updates a request's row in place, and an update that is
+        // read twice is kept once. The report and the HAR list them as they began, since a row's
+        // own time is when it was last written, which is when a request ended.
+        val attempts = attemptRead.rows.map(::readAttempt).distinctBy { it.row.id }
+            .sortedWith(compareBy({ it.startedAtUtcMs }, { it.row.id }))
+        val snapshotRowIds = snapshot?.rowIds.orEmpty()
+        val excluded = ArrayList<ReportAttempt>()
+        val confirmed = ArrayList<ReportAttempt>()
+        var pendingFromAnEarlierAppRun = 0
+        var pendingNotAttributed = 0
+        for (attempt in attempts) {
+            val inWindow = attempt.startedAtUtcMs < window.stopUtcMs && (attempt.endedAtUtcMs == null || attempt.endedAtUtcMs > window.startUtcMs)
+            if (!inWindow) {
+                excluded += attempt
+                continue
+            }
+            if (attempt.isPending) {
+                // A request that is still open was started by the process that wrote its row. When
+                // the app began a new run after that, the request was left behind by the old one.
+                val fromEarlierRun = appRunStartedAtUtcMs != null && attempt.startedAtUtcMs < appRunStartedAtUtcMs
+                // Without a run marker, a request that was already open at the first frame cannot be
+                // attributed to the app's current run, unless the snapshot proves it was not open then.
+                val notAttributed = appRunStartedAtUtcMs == null && attempt.startedAtUtcMs < window.startUtcMs &&
+                    (snapshot == null || attempt.row.id in snapshotRowIds)
+                if (fromEarlierRun) {
+                    pendingFromAnEarlierAppRun++
+                    continue
+                }
+                if (notAttributed) {
+                    pendingNotAttributed++
+                    continue
+                }
+            }
+            confirmed += attempt
+        }
+        val counts = ReportSelection.Counts(
+            eventsBeforeStart = eventsBeforeStart,
+            eventsAtOrAfterStop = eventsAtOrAfterStop,
+            attemptsEndedAtOrBeforeStart = excluded.count { it.endedAtUtcMs != null && it.endedAtUtcMs <= window.startUtcMs },
+            attemptsStartedAtOrAfterStop = excluded.count { it.startedAtUtcMs >= window.stopUtcMs },
+            pendingFromAnEarlierAppRun = pendingFromAnEarlierAppRun,
+            pendingNotAttributed = pendingNotAttributed,
+            openAtFirstFrame = confirmed.count { it.row.id in snapshotRowIds },
+        )
+        return ReportSelection(
+            record,
+            window,
+            includedEvents,
+            confirmed,
+            counts,
+            appRunStartedAtUtcMs,
+            snapshot?.takenAtUtcMs,
+            rowsOfOtherClients,
+        )
+    }
 
     /**
-     * A request belongs to the recording when it started before the last frame and ended after
-     * the first frame, or has not ended (`start < E && (end == null || end > S)`). The request's
-     * own times come from its HAR entry; `_date` is only a fallback, since the writer moves it
-     * each time the row is updated.
+     * Reads a note that the report can do without. Unlike the lines and the requests of the app,
+     * which the report is made of, a note that cannot be read leaves the report without it.
      */
-    private fun classifyRequest(row: Row, startMs: Long, endMs: Long): SelectedRequest {
+    private inline fun <T> note(note: String, read: () -> T): T? = try {
+        read()
+    } catch (exception: Exception) {
+        Log.w(TAG, note, exception)
+        null
+    }
+
+    /**
+     * A request's own times come from its HAR entry; the time of its row is only a fallback, since
+     * the writer moves it each time the row is updated.
+     */
+    private fun readAttempt(row: ReportRow): ReportAttempt {
         val meta = row.meta
         val entry = meta?.optJSONObject(DevinHttpFlagsApi.KEY_HAR)?.optJSONObject("log")?.optJSONArray("entries")?.optJSONObject(0)
         val flags = ArrayList<String>()
@@ -189,156 +524,78 @@ internal class SessionReportBuilder(
             flags += FLAG_END_FROM_ROW_DATE
             row.date
         }
+        return ReportAttempt(row, entry, state, start, end, flags)
+    }
 
-        val classification: String
-        when {
-            start >= endMs -> classification = AFTER_STOP
-            end != null && end <= startMs -> classification = BEFORE_START
-            else -> {
-                classification = IN_WINDOW
-                if (start < startMs) flags += FLAG_CROSSED_START
-                when {
-                    end == null -> flags += FLAG_PENDING
-                    end > endMs -> flags += FLAG_CROSSED_STOP
+    private fun readStartSnapshot(sessionId: String): StartSnapshot? {
+        val file = store.startSnapshotFile(sessionId)
+        if (!file.exists()) return null
+        return try {
+            val json = JSONObject(file.readText())
+            val attempts = json.optJSONArray("attempts")?.let { array ->
+                List(array.length()) { index -> array.optJSONObject(index) }.mapNotNull { item ->
+                    SnapshotAttempt(item.optLong("row_id"), item.optLongOrNull("started_at_utc_ms"))
                 }
-            }
-        }
-        return SelectedRequest(row, entry, state, start, end, classification, flags)
-    }
-
-    private fun countRowsOfOtherClients(clientId: String, startMs: Long, endMs: Long): Map<String, Int> {
-        // A raw query of the provider is not limited to the client in its URI, so the client is a condition here.
-        val selection = "${LogTable.COLUMN_CLIENT_ID} = ? AND ${LogTable.COLUMN_DATE} >= ? AND ${LogTable.COLUMN_DATE} < ?"
-        val endOfWindow = (endMs + LATE_GRACE_MS).toString()
-        return ClientContentProvider.getClientList(context)
-            .map { it.packageId }
-            .filter { it != clientId }
-            .mapNotNull { other ->
-                try {
-                    context.contentResolver.query(
-                        DevinUriHelper.getLogListUri(other, isRawQuery = true),
-                        arrayOf("COUNT(*)"),
-                        selection,
-                        arrayOf(other, startMs.toString(), endOfWindow),
-                        null,
-                    )?.use { cursor -> if (cursor.moveToFirst()) cursor.getInt(0) else 0 }
-                } catch (exception: Exception) {
-                    // A client whose rows cannot be read is not counted.
-                    null
-                }?.let { other to it }
-            }
-            .toMap()
-    }
-
-    /**
-     * Rows of [clientId] only. The provider takes the selection of a raw query as it is and does not
-     * limit it to the client named in the URI, so the client is the first condition.
-     */
-    private fun query(clientId: String, selection: String, args: Array<String>): List<Row> {
-        val cursor = try {
-            context.contentResolver.query(
-                DevinUriHelper.getLogListUri(clientId, isRawQuery = true),
-                PROJECTION,
-                "${LogTable.COLUMN_CLIENT_ID} = ? AND ($selection)",
-                arrayOf(clientId) + args,
-                "${LogTable.COLUMN_DATE} ASC",
-            )
+            }.orEmpty()
+            StartSnapshot(json.optLong("taken_at_utc_ms"), attempts)
         } catch (exception: Exception) {
-            Log.e(TAG, "Rows of $clientId could not be read", exception)
+            Log.w(TAG, "The requests noted at the first frame could not be read", exception)
             null
-        } ?: return emptyList()
-        return cursor.use {
-            val idColumn = it.getColumnIndexOrThrow(LogTable.COLUMN_ID)
-            val tagColumn = it.getColumnIndexOrThrow(LogTable.COLUMN_TAG)
-            val valueColumn = it.getColumnIndexOrThrow(LogTable.COLUMN_VALUE)
-            val dateColumn = it.getColumnIndexOrThrow(LogTable.COLUMN_DATE)
-            val metaColumn = it.getColumnIndexOrThrow(LogTable.COLUMN_META)
-            val typeColumn = it.getColumnIndexOrThrow(LogTable.COLUMN_TYPE_ID)
-            ArrayList<Row>(it.count).apply {
-                while (it.moveToNext()) {
-                    val meta = it.getStringOrNull(metaColumn)?.let { text ->
-                        try {
-                            JSONObject(text)
-                        } catch (exception: Exception) {
-                            null
-                        }
-                    }
-                    add(
-                        Row(
-                            id = it.getLong(idColumn),
-                            tag = it.getStringOrNull(tagColumn),
-                            value = it.getStringOrNull(valueColumn),
-                            date = it.getLong(dateColumn),
-                            meta = meta,
-                            typeId = it.getStringOrNull(typeColumn),
-                        )
-                    )
-                }
-            }
         }
     }
+
+    private class StartSnapshot(val takenAtUtcMs: Long, val attempts: List<SnapshotAttempt>) {
+        val rowIds: List<Long> = attempts.map { it.rowId }
+    }
+
+    private class SnapshotAttempt(val rowId: Long, val startedAtUtcMs: Long?)
 
     // --- report.json ---
 
-    private fun buildReport(
-        record: SessionRecord,
-        startMs: Long,
-        endMs: Long,
-        events: List<Pair<Row, String>>,
-        requests: List<SelectedRequest>,
-        otherClientRows: Map<String, Int>,
-    ): JSONObject {
-        val includedRequests = requests.filter { it.classification == IN_WINDOW }
-        val lateEvents = events.count { it.second == LATE_UNVERIFIED }
-        val pendingRequests = includedRequests.count { FLAG_PENDING in it.flags }
-        val crossedStart = includedRequests.count { FLAG_CROSSED_START in it.flags }
-        val crossedStop = includedRequests.count { FLAG_CROSSED_STOP in it.flags }
-        val otherRows = otherClientRows.values.sum()
+    private fun buildReport(selection: ReportSelection): JSONObject {
+        val record = selection.record
+        val window = selection.window
+        val counts = selection.counts
+        val confirmed = selection.attempts
+        val pending = confirmed.count { it.isPending }
+        val crossedStart = confirmed.count { it.startedAtUtcMs < window.startUtcMs }
+        val crossedStop = confirmed.count { it.endedAtUtcMs != null && it.endedAtUtcMs >= window.stopUtcMs }
 
         val eventsJson = JSONArray()
-        val excludedEventsJson = JSONArray()
-        events.forEach { (row, classification) ->
-            val item = JSONObject()
-                .put("row_id", row.id)
-                .put("tag", row.tag)
-                .put("received_at_utc_ms", row.date)
-                .put("offset_ms", row.date - startMs)
-            if (classification == IN_WINDOW || classification == LATE_UNVERIFIED) {
-                item.put("value", row.value)
-                row.meta?.let { item.put("meta", it) }
-                item.put("classification", classification)
-                eventsJson.put(item)
-            } else {
-                // Left out of the report, so only what is needed to check the window is kept.
-                item.put("reason", classification)
-                excludedEventsJson.put(item)
-            }
+        selection.events.forEach { row ->
+            eventsJson.put(
+                JSONObject()
+                    .put("row_id", row.id)
+                    .put("tag", row.tag)
+                    .put("logged_at_utc_ms", row.date)
+                    .put("offset_ms", row.date - window.startUtcMs)
+                    .put("value", row.value)
+                    .putOpt("meta", row.meta)
+            )
         }
-
         val requestsJson = JSONArray()
-        val excludedRequestsJson = JSONArray()
-        requests.forEach { request ->
-            val item = requestJson(request, startMs)
-            if (request.classification == IN_WINDOW) requestsJson.put(item) else excludedRequestsJson.put(item)
-        }
+        confirmed.forEach { attempt -> requestsJson.put(requestJson(attempt, window)) }
 
         val gaps = JSONArray()
         fun gap(code: String, count: Int? = null) {
             gaps.put(JSONObject().put("code", code).putOpt("count", count).put("explanation", GAP_EXPLANATIONS.getValue(code)))
         }
-        gap(GAP_EVENT_TIME_IS_ARRIVAL)
-        if (lateEvents > 0) gap(GAP_LATE_EVENTS_UNVERIFIED, lateEvents)
-        if (pendingRequests > 0) gap(GAP_REQUESTS_PENDING, pendingRequests)
+        gap(GAP_LINES_STILL_IN_TRANSIT)
+        if (window.stopIsEstimated) gap(GAP_CAPTURE_STOP_ESTIMATED)
+        if (pending > 0) gap(GAP_REQUESTS_PENDING, pending)
         if (crossedStop > 0) gap(GAP_RESPONSE_AFTER_STOP_REDUCED, crossedStop)
-        if (requests.any { FLAG_TIME_FROM_ROW_DATE in it.flags }) gap(GAP_REQUEST_TIME_FROM_ROW_DATE)
-        if (requests.any { FLAG_END_FROM_ROW_DATE in it.flags }) gap(GAP_REQUEST_END_FROM_ROW_DATE)
-        if (otherRows > 0) gap(GAP_ROWS_OF_OTHER_APPS_NOT_INCLUDED, otherRows)
-        if (record.state == SessionState.INCOMPLETE) gap(GAP_SESSION_INCOMPLETE)
-        if (!record.hasVideo) gap(GAP_NO_VIDEO)
+        if (confirmed.any { FLAG_TIME_FROM_ROW_DATE in it.flags }) gap(GAP_REQUEST_TIME_FROM_ROW_DATE)
+        if (confirmed.any { FLAG_END_FROM_ROW_DATE in it.flags }) gap(GAP_REQUEST_END_FROM_ROW_DATE)
+        if (counts.pendingFromAnEarlierAppRun > 0) gap(GAP_REQUESTS_FROM_AN_EARLIER_APP_RUN, counts.pendingFromAnEarlierAppRun)
+        if (counts.pendingNotAttributed > 0) gap(GAP_REQUESTS_NOT_ATTRIBUTED, counts.pendingNotAttributed)
+        if (selection.rowsOfOtherApps != null && selection.rowsOfOtherApps > 0) gap(GAP_ROWS_OF_OTHER_APPS_NOT_INCLUDED, selection.rowsOfOtherApps)
+        if (selection.rowsOfOtherApps == null) gap(GAP_ROWS_OF_OTHER_APPS_NOT_COUNTED)
+        if (record.hostBuildLabel == null) gap(GAP_HOST_BUILD_LABEL_UNKNOWN)
+        if (record.hostRunId == null) gap(GAP_HOST_RUN_ID_UNKNOWN)
 
         return JSONObject().apply {
             put("format", REPORT_FORMAT)
-            put("format_version", 1)
+            put("format_version", 2)
             put("generated_at_utc_ms", System.currentTimeMillis())
             put("session", record.toJson())
             put("client", JSONObject().apply {
@@ -346,120 +603,159 @@ internal class SessionReportBuilder(
                 put("version_name", record.hostVersionName)
                 put("version_code", record.hostVersionCode)
                 put("build_label", record.hostBuildLabel)
+                put("host_run_id", record.hostRunId)
                 put("sdk_version", record.sdkVersion)
+                put("app_run_started_at_utc_ms", selection.appRunStartedAtUtcMs)
+                put(
+                    "metadata_source",
+                    if (record.source == SessionSource.SHAKE) "the request the app sent" else "the installed package, read by Devin",
+                )
             })
             put("devin", JSONObject().apply {
                 put("app_version", BuildConfig.VERSION_NAME)
                 put("protocol_version", SessionContract.PROTOCOL_VERSION)
             })
             put("files", JSONObject().apply {
-                put("video", if (record.hasVideo) VIDEO_FILE else JSONObject.NULL)
+                put("video", if (record.videoSizeBytes > 0) VIDEO_FILE else JSONObject.NULL)
                 put("har", HAR_FILE)
                 put("report", REPORT_FILE)
             })
             put("time", JSONObject().apply {
                 put("requested_at_utc_ms", record.requestedAtUtcMs)
                 put("recording_started_at_utc_ms", record.recordingStartedAtUtcMs)
-                put("first_frame_utc_ms", startMs)
-                put("last_frame_utc_ms", endMs)
-                put("stop_requested_at_utc_ms", record.stopRequestedAtUtcMs)
+                put("first_frame_utc_ms", window.startUtcMs)
+                put("capture_stopped_at_utc_ms", window.stopUtcMs)
+                put("capture_stopped_is_estimated", window.stopIsEstimated)
+                putOpt("last_frame_utc_ms", window.lastFrameUtcMs)
+                putOpt("stop_requested_at_utc_ms", record.stopRequestedAtUtcMs)
                 put("video_duration_ms", record.videoDurationMs)
-                put("late_grace_ms", LATE_GRACE_MS)
-                put("event_window_rule", "A line is in the report when Devin received it from first_frame_utc_ms up to last_frame_utc_ms + late_grace_ms. Devin stores no other time for a line, so a line's offset is an estimate.")
-                put("request_window_rule", "A request is in the report when it started before last_frame_utc_ms and ended after first_frame_utc_ms, or has not ended. Its times are its own, as the network writer stored them.")
+                put("late_delivery_wait_ms", BUILD_DELAY_AFTER_STOP_MS)
+                put("units", "Every time ending in _utc_ms is a wall-clock time in milliseconds since the epoch, on the device's clock. "
+                    + "A frame's presentation time is on the monotonic clock of the device, which does not move when the wall clock is corrected.")
+                put("clock_mapping", "The wall clock and the monotonic clock are read together when the capture starts. "
+                    + "first_frame_utc_ms and capture_stopped_at_utc_ms are the first frame's presentation time and the capture-stop "
+                    + "monotonic time, each mapped to the wall clock through that pair.")
+                put("estimated_endpoints", if (window.stopIsEstimated) {
+                    "Devin's process ended before the capture stopped, so the capture-stop time is estimated as the latest of the last " +
+                        "frame and the requested stop. Lines the app logged between that moment and the end of the process may be missing."
+                } else {
+                    JSONObject.NULL
+                })
+                put("event_window_rule", "An event is in the report when the app logged it at or after first_frame_utc_ms and before capture_stopped_at_utc_ms. "
+                    + "Its offset is from the first frame.")
+                put("request_window_rule", "A request is in the report when it started before capture_stopped_at_utc_ms and ended after "
+                    + "first_frame_utc_ms, or has not ended. Its times are its own, as the network writer stored them.")
                 put("accuracy", JSONObject().apply {
-                    put("first_and_last_frame", "Estimated from the wall clock and the time at which the encoder delivered each frame.")
-                    put("events", "Estimated: the time Devin received the line, which is later than the moment the app logged it.")
-                    put("requests", "The start and the wait for the response headers are measured by the app that made the request. A response whose body arrived after its headers ends, for this report, when Devin received its row.")
+                    put("first_frame", "The moment the encoder wrote the first frame, which is a little after that frame was on screen.")
+                    put("events", "The moment the app logged the line, on the device clock. It is not the moment Devin received it.")
+                    put("requests", "The start and the wait for the response headers are measured by the app that made the request. "
+                        + "A response whose body arrived after its headers ends, for this report, when the app last wrote the row.")
                 })
             })
             put("events", eventsJson)
-            put("events_not_included", excludedEventsJson)
             put("requests", requestsJson)
-            put("requests_not_included", excludedRequestsJson)
+            put("not_included", JSONObject().apply {
+                put("events_before_first_frame", counts.eventsBeforeStart)
+                put("events_at_or_after_stop", counts.eventsAtOrAfterStop)
+                put("requests_ended_at_or_before_first_frame", counts.attemptsEndedAtOrBeforeStart)
+                put("requests_started_at_or_after_stop", counts.attemptsStartedAtOrAfterStop)
+                put("requests_still_open_from_an_earlier_app_run", counts.pendingFromAnEarlierAppRun)
+                put("requests_still_open_not_attributed", counts.pendingNotAttributed)
+            })
             put("rows_of_other_apps", JSONObject().apply {
-                put("in_the_same_time", JSONObject(otherClientRows.mapValues { it.value as Any? }))
+                put("in_the_same_time", selection.rowsOfOtherApps?.let { it as Any } ?: JSONObject.NULL)
                 put("included_in_this_report", 0)
+            })
+            put("log_read", JSONObject().apply {
+                put("events", "ok")
+                put("requests", "ok")
+                put("requests_open_at_first_frame", if (selection.snapshotTakenAtUtcMs != null) "ok" else "missing")
+                put("app_run_marker", if (selection.appRunStartedAtUtcMs != null) "found" else "none_or_unreadable")
+                put("other_apps", if (selection.rowsOfOtherApps != null) "ok" else "failed")
             })
             put("coverage_gaps", gaps)
             put("counts", JSONObject().apply {
-                put("events_in_window", events.count { it.second == IN_WINDOW })
-                put("events_arrived_after_last_frame", lateEvents)
-                put("events_before_first_frame", events.count { it.second == BEFORE_START })
-                put("events_after_the_grace", events.count { it.second == AFTER_STOP })
-                put("requests_included", includedRequests.size)
-                put("requests_without_response", pendingRequests)
+                put("events_in_window", selection.events.size)
+                put("requests_included", confirmed.size)
+                put("requests_without_response", pending)
                 put("requests_started_before_first_frame", crossedStart)
-                put("requests_answered_after_last_frame", crossedStop)
-                put("requests_before_first_frame", requests.count { it.classification == BEFORE_START })
-                put("requests_started_after_last_frame", requests.count { it.classification == AFTER_STOP })
-                put("rows_of_other_apps_in_the_same_time", otherRows)
+                put("requests_answered_after_stop", crossedStop)
+                put("requests_open_at_first_frame", counts.openAtFirstFrame)
+                put("requests_still_open_from_an_earlier_app_run", counts.pendingFromAnEarlierAppRun)
+                put("requests_still_open_not_attributed", counts.pendingNotAttributed)
+                put("rows_of_other_apps_in_the_same_time", selection.rowsOfOtherApps?.let { it as Any } ?: JSONObject.NULL)
             })
             put("contains_raw_data", true)
             put("contains_raw_data_note", "The report holds the app's own log lines and request details, including any credentials the app sent or logged. Use test accounts only.")
         }
     }
 
-    private fun requestJson(request: SelectedRequest, startMs: Long): JSONObject {
-        val response = request.entry?.optJSONObject("response")
-        val requestPart = request.entry?.optJSONObject("request")
-        val meta = request.row.meta
+    /** What the report says about one request. The fields written here are the only ones that leave Devin. */
+    private fun requestJson(attempt: ReportAttempt, window: ReportWindow): JSONObject {
+        val response = attempt.entry?.optJSONObject("response")
+        val requestPart = attempt.entry?.optJSONObject("request")
+        val flags = flagsOf(attempt, window)
         return JSONObject().apply {
-            put("row_id", request.row.id)
+            put("row_id", attempt.row.id)
             put("method", requestPart?.optString("method"))
-            put("url", meta?.optString(DevinHttpFlagsApi.KEY_URL) ?: requestPart?.optString("url"))
-            put("state", request.state)
+            put("url", attempt.row.meta?.optString(DevinHttpFlagsApi.KEY_URL) ?: requestPart?.optString("url"))
+            put("state", attempt.state)
             response?.let { put("status", it.optInt("status")) }
-            put("started_at_utc_ms", request.startedAtUtcMs)
-            putOpt("ended_at_utc_ms", request.endedAtUtcMs)
-            put("offset_start_ms", request.startedAtUtcMs - startMs)
-            putOpt("offset_end_ms", request.endedAtUtcMs?.minus(startMs))
-            put("classification", request.classification)
-            put("flags", JSONArray(request.flags))
-            put("response_in_har", when {
-                FLAG_CROSSED_STOP in request.flags -> "status_and_duration_only"
-                request.state == STATE_PENDING -> "none"
-                else -> "full"
-            })
-            meta?.optString(DevinHttpFlagsApi.KEY_SUMMERY_OF_ERROR)?.takeIf { it.isNotEmpty() }?.let { put("error_summary", it) }
+            put("started_at_utc_ms", attempt.startedAtUtcMs)
+            putOpt("ended_at_utc_ms", attempt.endedAtUtcMs)
+            put("offset_start_ms", attempt.startedAtUtcMs - window.startUtcMs)
+            putOpt("offset_end_ms", attempt.endedAtUtcMs?.minus(window.startUtcMs))
+            put("flags", JSONArray(flags))
+            put("response_in_har", if (FLAG_CROSSED_STOP in flags) "status_and_duration_only" else if (attempt.state == STATE_PENDING) "none" else "full")
+            attempt.row.meta?.optString(DevinHttpFlagsApi.KEY_SUMMERY_OF_ERROR)?.takeIf { it.isNotEmpty() }?.let { put("error_summary", it) }
         }
+    }
+
+    /** How a request stands in the window: whether it was open at an edge of it, and whether it is still open now. */
+    private fun flagsOf(attempt: ReportAttempt, window: ReportWindow): List<String> = buildList {
+        addAll(attempt.flags)
+        if (attempt.isPending) add(FLAG_PENDING)
+        if (attempt.startedAtUtcMs < window.startUtcMs) add(FLAG_CROSSED_START)
+        if (attempt.endedAtUtcMs != null && attempt.endedAtUtcMs >= window.stopUtcMs) add(FLAG_CROSSED_STOP)
     }
 
     // --- network.har ---
 
-    private fun buildHar(record: SessionRecord, startMs: Long, requests: List<SelectedRequest>): JSONObject {
+    private fun buildHar(selection: ReportSelection): JSONObject {
+        val record = selection.record
         val pageId = "session_${record.sessionId}"
         val entries = JSONArray()
-        requests.filter { it.classification == IN_WINDOW }.forEach { request ->
-            val entry = request.entry?.let { JSONObject(it.toString()) } ?: return@forEach
+        selection.attempts.forEach { attempt ->
+            // A network row that holds no request details is in the HAR as it is in the report.
+            val entry = attempt.entry?.let { JSONObject(it.toString()) } ?: entryWithoutDetails(attempt)
             entry.put("pageref", pageId)
-            if (FLAG_CROSSED_STOP in request.flags) {
-                // The response arrived after the recording stopped, so it is not what the tester saw.
+            if (attempt.endedAtUtcMs != null && attempt.endedAtUtcMs >= selection.window.stopUtcMs) {
+                // The response arrived when the capture had stopped, so it is not what the tester saw.
                 entry.put("response", statusOnlyResponse(entry.optJSONObject("response")))
             } else if (entry.isNull("response")) {
                 // HAR 1.2 requires a response object. Status 0 stands for none.
-                entry.put("response", noResponse(pending = request.state == STATE_PENDING))
+                entry.put("response", noResponse(pending = attempt.state == STATE_PENDING))
             }
-            request.row.meta?.optString(DevinHttpFlagsApi.KEY_SUMMERY_OF_ERROR)?.takeIf { it.isNotEmpty() }?.let { entry.put("_error", it) }
-            request.endedAtUtcMs?.takeIf { FLAG_END_FROM_ROW_DATE in request.flags }?.let { end ->
+            attempt.row.meta?.optString(DevinHttpFlagsApi.KEY_SUMMERY_OF_ERROR)?.takeIf { it.isNotEmpty() }?.let { entry.put("_error", it) }
+            attempt.endedAtUtcMs?.takeIf { FLAG_END_FROM_ROW_DATE in attempt.flags }?.let { end ->
                 // HAR has no field for an estimated end, so this is a Devin field on the entry.
-                val totalMs = end - request.startedAtUtcMs
+                val totalMs = end - attempt.startedAtUtcMs
                 entry.put("_time_total_estimated_ms", totalMs)
                 coverWholeRequest(entry, totalMs)
             }
             entry.put(
                 "comment",
-                "Devin session ${record.sessionId}, row ${request.row.id}: ${request.state}" +
-                    request.flags.joinToString("") { ", $it" },
+                "Devin session ${record.sessionId}, row ${attempt.row.id}: ${attempt.state}" +
+                    flagsOf(attempt, selection.window).joinToString("") { ", $it" },
             )
-            entries.put(entry)
+            entries.put(asHarEntry(entry))
         }
         val page = JSONObject().apply {
-            put("startedDateTime", formatIso(startMs))
+            put("startedDateTime", formatIso(selection.window.startUtcMs))
             put("id", pageId)
             put("title", "QA session of ${record.clientPackage}")
             put("pageTimings", JSONObject().put("onContentLoad", -1).put("onLoad", -1))
-            put("comment", "The recording, from the first to the last video frame")
+            put("comment", "The recording, from the first frame to the moment the screen capture stopped")
         }
         return JSONObject().apply {
             put("log", JSONObject().apply {
@@ -473,6 +769,99 @@ internal class SessionReportBuilder(
                 put("pages", JSONArray().put(page))
                 put("entries", entries)
             })
+        }
+    }
+
+    /**
+     * An entry in the shape HAR 1.2 asks for, which a strict reader of HAR files holds it to. The
+     * network writer leaves a member it did not fill as `null`, and HAR has no null: such a member is
+     * left out, and a timing that does not apply is -1, as HAR says it is. A JSON body, which the
+     * writer stores parsed, is written as text again. Only this copy is changed; the stored row stays
+     * as the writer wrote it.
+     */
+    private fun asHarEntry(entry: JSONObject): JSONObject {
+        // A JSON body is stored parsed. It becomes text before anything else, so that a null of
+        // the body itself stays in it.
+        textAsStored(entry.optJSONObject("request")?.optJSONObject("postData"))
+        textAsStored(entry.optJSONObject("response")?.optJSONObject("content"))
+        val server = entry.optString("serverIPAddress")
+        if (server.isNotEmpty() && !isIpAddress(server)) entry.remove("serverIPAddress")
+        val harEntry = withoutNulls(entry, member = null) as JSONObject
+        val response = harEntry.optJSONObject("response")
+        val content = response?.optJSONObject("content")
+        if (content != null && content.optLong("size", -1L) == 0L && response != null) {
+            // HAR gives the length of the body, which the writer leaves at zero: the text that is
+            // written here, or what the app received when there is no text.
+            val written = (content.opt("text") as? String)?.toByteArray(Charsets.UTF_8)?.size?.toLong()?.takeIf { it > 0 }
+            val received = response.optLong("bodySize", -1L).takeIf { it > 0 && !hasHeader(response, "content-encoding") }
+            (written ?: received)?.let { content.put("size", it) }
+        }
+        return harEntry
+    }
+
+    /**
+     * Whether [text] is an IP address. The network writer stores the name of the server it talked
+     * to, where HAR asks for the IP address; a name is left out of the HAR.
+     */
+    private fun isIpAddress(text: String): Boolean =
+        text.matches(Regex("([0-9]{1,3}\\.){3}[0-9]{1,3}")) || (':' in text && text.matches(Regex("[0-9a-fA-F:.]+")))
+
+    /** The body of [holder], when the writer stored it as parsed JSON, is written as its text. */
+    private fun textAsStored(holder: JSONObject?) {
+        if (holder == null) return
+        when (val text = holder.opt("text")) {
+            is JSONObject -> holder.put("text", text.toString())
+            is JSONArray -> holder.put("text", text.toString())
+        }
+    }
+
+    private fun withoutNulls(value: Any, member: String?): Any = when (value) {
+        is JSONObject -> JSONObject().apply {
+            for (key in value.keys()) {
+                if (value.isNull(key)) {
+                    if (member == "timings" && key in TIMINGS_WITHOUT_A_VALUE) put(key, -1)
+                } else {
+                    put(key, withoutNulls(value.get(key), key))
+                }
+            }
+        }
+        is JSONArray -> JSONArray().apply {
+            for (index in 0 until value.length()) put(withoutNulls(value.get(index), member))
+        }
+        else -> value
+    }
+
+    private fun hasHeader(response: JSONObject, name: String): Boolean {
+        val headers = response.optJSONArray("headers") ?: return false
+        return (0 until headers.length()).any { index ->
+            headers.optJSONObject(index)?.optString("name")?.equals(name, ignoreCase = true) == true
+        }
+    }
+
+    /**
+     * The entry of a network row that holds no request details, as a writer of an earlier version
+     * could leave behind. HAR 1.2 needs a request and a response for every entry, so this one
+     * says only what the row says: that a request of the app began, and that it has no answer.
+     */
+    private fun entryWithoutDetails(attempt: ReportAttempt): JSONObject {
+        val url = attempt.row.meta?.optString(DevinHttpFlagsApi.KEY_URL).orEmpty()
+        return JSONObject().apply {
+            put("startedDateTime", formatIso(attempt.startedAtUtcMs))
+            put("time", -1)
+            put("request", JSONObject().apply {
+                put("method", "")
+                put("url", url)
+                put("httpVersion", "")
+                put("cookies", JSONArray())
+                put("headers", JSONArray())
+                put("queryString", JSONArray())
+                put("headersSize", -1)
+                put("bodySize", 0)
+                put("comment", "The row of this request holds no details of it")
+            })
+            put("response", noResponse(pending = attempt.state == STATE_PENDING))
+            put("cache", JSONObject())
+            put("timings", JSONObject().put("send", -1).put("wait", -1).put("receive", -1))
         }
     }
 
@@ -504,31 +893,49 @@ internal class SessionReportBuilder(
         put("content", JSONObject().apply {
             put("size", 0)
             put("mimeType", response?.optJSONObject("content")?.optString("mimeType") ?: "")
-            put("comment", "Left out: the response arrived after the recording stopped")
+            put("comment", "Left out: the response arrived after the screen capture stopped")
         })
         put("redirectURL", "")
         put("headersSize", -1)
         put("bodySize", -1)
-        put("comment", "The response arrived after the recording stopped. Only the status and the duration are kept.")
+        put("comment", "The response arrived after the screen capture stopped. Only the status and the duration are kept.")
+    }
+
+    // --- Publishing ---
+
+    /**
+     * Reads both files back, then writes them next to their targets and moves them into place. A
+     * reader never sees half a file, and the report, which marks the session as reported, is the
+     * last file to appear.
+     */
+    private fun publish(sessionId: String, reportText: String, harText: String, attemptCount: Int) {
+        val report = JSONObject(reportText)
+        val har = JSONObject(harText)
+        val requests = report.optJSONArray("requests")
+        val entries = har.optJSONObject("log")?.optJSONArray("entries")
+        if (requests == null || entries == null || requests.length() != attemptCount || entries.length() != attemptCount) {
+            throw JSONException("The report and the HAR do not hold the same requests")
+        }
+        if (SessionReportSummary.parse(report) == null) throw JSONException("The report cannot be read back")
+        val reportFile = store.reportFile(sessionId)
+        val harFile = store.harFile(sessionId)
+        val folder = folderOf(reportFile)
+        val temporaryReport = File(folder, reportFile.name + ".tmp")
+        val temporaryHar = File(folder, harFile.name + ".tmp")
+        temporaryHar.writeText(harText)
+        temporaryReport.writeText(reportText)
+        if (!temporaryHar.renameTo(harFile)) {
+            temporaryHar.delete()
+            temporaryReport.delete()
+            throw IllegalStateException("Cannot write ${harFile.path}")
+        }
+        if (!temporaryReport.renameTo(reportFile)) {
+            temporaryReport.delete()
+            throw IllegalStateException("Cannot write ${reportFile.path}")
+        }
     }
 
     // --- Times ---
-
-    /** S: the first usable frame, on the wall clock. */
-    private fun recordingStartMs(record: SessionRecord): Long =
-        record.firstFramePtsUs?.let { record.frameUtcMs(it) }
-            ?: record.firstFrameUtcMs
-            ?: record.recordingStartedAtUtcMs
-            ?: record.stopRequestedAtUtcMs
-            ?: record.requestedAtUtcMs
-
-    /** E: the last frame, the moment the recording stopped having anything to show. */
-    private fun recordingEndMs(record: SessionRecord): Long =
-        record.lastFramePtsUs?.let { record.frameUtcMs(it) }
-            ?: record.lastFrameUtcMs
-            ?: record.stopRequestedAtUtcMs
-            ?: record.recordingStartedAtUtcMs
-            ?: record.requestedAtUtcMs
 
     private val isoFormat = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss.SSS'Z'", Locale.US).apply {
         timeZone = TimeZone.getTimeZone("UTC")
@@ -543,9 +950,11 @@ internal class SessionReportBuilder(
 
     private fun formatIso(utcMs: Long): String = isoFormat.format(java.util.Date(utcMs))
 
+    private fun JSONObject.optLongOrNull(key: String): Long? = if (isNull(key)) null else optLong(key)
+
     /** Written next to the target first and moved into place, so a reader never sees half a file. */
     private fun writeAtomically(target: File, text: String) {
-        val temporary = File(target.parentFile, target.name + ".tmp")
+        val temporary = File(folderOf(target), target.name + ".tmp")
         temporary.writeText(text)
         if (!temporary.renameTo(target)) {
             temporary.delete()
@@ -553,16 +962,31 @@ internal class SessionReportBuilder(
         }
     }
 
+    /**
+     * The folder of [file], made when it is missing. A session's folder exists once its record is
+     * saved; it is made here as well, so that a folder that went missing costs one failed report
+     * rather than every later one.
+     */
+    private fun folderOf(file: File): File = file.parentFile.also { folder ->
+        if (!folder.exists() && !folder.mkdirs()) throw IllegalStateException("Cannot create session folder ${folder.path}")
+    }
+
+    /** The log store could not be read. The report is not built, rather than built as if nothing happened. */
+    internal class LogReadException(message: String) : IllegalStateException(message)
+
     companion object {
         private const val TAG = "DevinSessionReport"
 
         private const val REPORT_FORMAT = "devin_session_report"
 
-        /** How long after the last frame a line may still arrive and be part of the report. */
-        const val LATE_GRACE_MS = 5_000L
+        /**
+         * How long the report waits after the capture stopped before it reads the log store. Lines
+         * the app logged before the stop can still be on their way to Devin during this time.
+         */
+        const val BUILD_DELAY_AFTER_STOP_MS = 5_000L
 
-        /** How far outside the window lines and requests are listed as not included. */
-        private const val EXCLUDED_MARGIN_MS = 10_000L
+        /** How far outside the window lines are read, so that they can be counted. */
+        private const val EVENT_MARGIN_MS = 10_000L
 
         /** How far before the first frame a request may have started and still be looked at. */
         private const val REQUEST_LOOKBACK_MS = 60L * 60L * 1_000L
@@ -579,50 +1003,48 @@ internal class SessionReportBuilder(
         private const val REPORT_FILE = "report.json"
         private val ZIP_CONTENT = setOf(HAR_FILE, REPORT_FILE)
 
-        private const val IN_WINDOW = "in_window"
-        private const val LATE_UNVERIFIED = "arrived_after_last_frame"
-        private const val BEFORE_START = "before_first_frame"
-        private const val AFTER_STOP = "after_last_frame"
+        /** The timings of a HAR entry. One that does not apply to the request is -1, not absent. */
+        private val TIMINGS_WITHOUT_A_VALUE = setOf("blocked", "dns", "connect", "ssl", "send", "wait", "receive")
 
-        private const val STATE_FINISHED = "finished"
-        private const val STATE_ERROR = "network_error"
-        private const val STATE_PENDING = "pending"
+        internal const val STATE_FINISHED = "finished"
+        internal const val STATE_ERROR = "network_error"
+        internal const val STATE_PENDING = "pending"
 
-        private const val FLAG_PENDING = "no_response_yet"
+        internal const val FLAG_PENDING = "no_response_yet"
         private const val FLAG_CROSSED_START = "started_before_first_frame"
-        private const val FLAG_CROSSED_STOP = "answered_after_last_frame"
+        private const val FLAG_CROSSED_STOP = "answered_after_stop"
         private const val FLAG_TIME_FROM_ROW_DATE = "time_from_row_date"
         private const val FLAG_END_FROM_ROW_DATE = "end_from_row_date"
 
-        private const val GAP_EVENT_TIME_IS_ARRIVAL = "EVENT_TIME_IS_ARRIVAL"
-        private const val GAP_LATE_EVENTS_UNVERIFIED = "LATE_EVENTS_UNVERIFIED"
+        private const val GAP_LINES_STILL_IN_TRANSIT = "LINES_STILL_IN_TRANSIT"
+        private const val GAP_CAPTURE_STOP_ESTIMATED = "CAPTURE_STOP_ESTIMATED"
         private const val GAP_REQUESTS_PENDING = "REQUESTS_PENDING"
         private const val GAP_RESPONSE_AFTER_STOP_REDUCED = "RESPONSE_AFTER_STOP_REDUCED"
         private const val GAP_REQUEST_TIME_FROM_ROW_DATE = "REQUEST_TIME_FROM_ROW_DATE"
         private const val GAP_REQUEST_END_FROM_ROW_DATE = "REQUEST_END_FROM_ROW_DATE"
+        private const val GAP_REQUESTS_FROM_AN_EARLIER_APP_RUN = "REQUESTS_FROM_AN_EARLIER_APP_RUN"
+        private const val GAP_REQUESTS_NOT_ATTRIBUTED = "REQUESTS_NOT_ATTRIBUTED"
         private const val GAP_ROWS_OF_OTHER_APPS_NOT_INCLUDED = "ROWS_OF_OTHER_APPS_NOT_INCLUDED"
-        private const val GAP_SESSION_INCOMPLETE = "SESSION_INCOMPLETE"
-        private const val GAP_NO_VIDEO = "NO_VIDEO"
+        private const val GAP_ROWS_OF_OTHER_APPS_NOT_COUNTED = "ROWS_OF_OTHER_APPS_NOT_COUNTED"
+        private const val GAP_HOST_BUILD_LABEL_UNKNOWN = "HOST_BUILD_LABEL_UNKNOWN"
+        private const val GAP_HOST_RUN_ID_UNKNOWN = "HOST_RUN_ID_UNKNOWN"
 
         private val GAP_EXPLANATIONS = mapOf(
-            GAP_EVENT_TIME_IS_ARRIVAL to "A line's time is when Devin received it, not when the app logged it. The offset of every event is an estimate by that delay.",
-            GAP_LATE_EVENTS_UNVERIFIED to "These lines arrived after the last frame, within the grace period. They may have been logged before the recording stopped, or after it; the report cannot tell.",
+            GAP_LINES_STILL_IN_TRANSIT to "Lines the app logged before the screen capture stopped can still be on their way to Devin when the report is built. " +
+                "The report waits ${BUILD_DELAY_AFTER_STOP_MS / 1_000} seconds for them; one that arrives later is missing.",
+            GAP_CAPTURE_STOP_ESTIMATED to "Devin was stopped before the capture ended, so the end of the window is estimated. Lines logged after the last frame may be missing.",
             GAP_REQUESTS_PENDING to "These requests had no response when the report was built. Their end is unknown.",
-            GAP_RESPONSE_AFTER_STOP_REDUCED to "These requests were answered after the last frame. The HAR keeps only their status and duration.",
-            GAP_REQUEST_TIME_FROM_ROW_DATE to "At least one request has no start time of its own in its row, so the time Devin received the row is used instead.",
-            GAP_REQUEST_END_FROM_ROW_DATE to "At least one request has no usable stored duration: it failed, or its body arrived more than half a second after its response headers. The end of such a request is estimated as the time Devin received its last update, which is later than its true end.",
+            GAP_RESPONSE_AFTER_STOP_REDUCED to "These requests were answered when the screen capture had stopped or was stopping. The HAR keeps only their status and duration.",
+            GAP_REQUEST_TIME_FROM_ROW_DATE to "At least one request has no start time of its own in its row, so the time the app wrote the row is used instead.",
+            GAP_REQUEST_END_FROM_ROW_DATE to "At least one request has no usable stored duration: it failed, or its body arrived more than half a second after its response headers. " +
+                "The end of such a request is estimated as the time the app last wrote its row, which is later than its true end.",
+            GAP_REQUESTS_FROM_AN_EARLIER_APP_RUN to "These requests were started before the app's current run began and never got a response: an earlier run of the app left them open. They are counted and not listed.",
+            GAP_REQUESTS_NOT_ATTRIBUTED to "These requests were already open at the first frame and still have no response, and the app wrote no line that tells when its current run began, " +
+                "so the report cannot tell whether they belong to this run. They are counted and not listed.",
             GAP_ROWS_OF_OTHER_APPS_NOT_INCLUDED to "Other apps wrote this many lines in the same time. None of them is in this report.",
-            GAP_SESSION_INCOMPLETE to "The recording did not end the way the tester asked. The video may be shorter than expected.",
-            GAP_NO_VIDEO to "This session has no playable video.",
-        )
-
-        private val PROJECTION = arrayOf(
-            LogTable.COLUMN_ID,
-            LogTable.COLUMN_TAG,
-            LogTable.COLUMN_VALUE,
-            LogTable.COLUMN_DATE,
-            LogTable.COLUMN_META,
-            LogTable.COLUMN_TYPE_ID,
+            GAP_ROWS_OF_OTHER_APPS_NOT_COUNTED to "The lines other apps wrote in the same time could not be counted.",
+            GAP_HOST_BUILD_LABEL_UNKNOWN to "The session was started from Devin, so the report does not know which build of the app was recorded; it holds the version of the installed package instead.",
+            GAP_HOST_RUN_ID_UNKNOWN to "The session was started from Devin, so the report has no identifier of the app run that was recorded.",
         )
 
         private fun zipFileName(sessionId: String) = "devin-session-${sessionId.take(8)}.zip"
@@ -645,21 +1067,24 @@ internal class SessionReportBuilder(
 
 /** What Devin's screen shows of a report before the tester shares it. */
 data class SessionReportSummary(
+    /** S, the first frame. */
     val windowStartUtcMs: Long,
+    /** E, the moment the capture stopped. */
     val windowEndUtcMs: Long,
+    val stopIsEstimated: Boolean,
     val eventsInWindow: Int,
-    val eventsArrivedAfterLastFrame: Int,
     val requestsIncluded: Int,
     val requestsWithoutResponse: Int,
     val requestsCrossingAnEdge: Int,
+    /** Requests still open that an earlier run of the app left behind, or that could not be attributed to a run. */
+    val unattributedRequests: Int,
     val rowsOfOtherApps: Int,
-    val incomplete: Boolean,
     val gapExplanations: List<String>,
     val events: List<EventLine>,
     val requests: List<RequestLine>,
 ) {
     /** One event of the report, as a line for the review. [offsetMs] is from the first frame; negative means before it. */
-    class EventLine(val offsetMs: Long, val tag: String, val value: String, val late: Boolean)
+    class EventLine(val offsetMs: Long, val tag: String, val value: String)
 
     /** One request of the report. [url] has no query string, so nothing in it shows on Devin's screen. */
     class RequestLine(val offsetStartMs: Long, val method: String, val url: String, val outcome: String)
@@ -668,51 +1093,55 @@ data class SessionReportSummary(
         fun read(reportFile: File): SessionReportSummary? {
             if (!reportFile.exists()) return null
             return try {
-                val json = JSONObject(reportFile.readText())
-                val counts = json.optJSONObject("counts") ?: return null
-                val time = json.optJSONObject("time")
-                val eventArray = json.optJSONArray("events")
-                val requestArray = json.optJSONArray("requests")
-                SessionReportSummary(
-                    windowStartUtcMs = time?.optLong("first_frame_utc_ms") ?: 0L,
-                    windowEndUtcMs = time?.optLong("last_frame_utc_ms") ?: 0L,
-                    eventsInWindow = counts.optInt("events_in_window"),
-                    eventsArrivedAfterLastFrame = counts.optInt("events_arrived_after_last_frame"),
-                    requestsIncluded = counts.optInt("requests_included"),
-                    requestsWithoutResponse = counts.optInt("requests_without_response"),
-                    requestsCrossingAnEdge = counts.optInt("requests_started_before_first_frame") + counts.optInt("requests_answered_after_last_frame"),
-                    rowsOfOtherApps = counts.optInt("rows_of_other_apps_in_the_same_time"),
-                    incomplete = json.optJSONObject("session")?.optString("state") == SessionState.INCOMPLETE.name,
-                    gapExplanations = json.optJSONArray("coverage_gaps")?.let { array ->
-                        List(array.length()) { index -> array.optJSONObject(index)?.optString("explanation").orEmpty() }
-                    }.orEmpty(),
-                    events = eventArray?.let { array ->
-                        List(array.length()) { index ->
-                            val item = array.optJSONObject(index)
-                            EventLine(
-                                offsetMs = item?.optLong("offset_ms") ?: 0L,
-                                tag = item?.optString("tag").orEmpty(),
-                                value = item?.optString("value").orEmpty(),
-                                late = item?.optString("classification") == "arrived_after_last_frame",
-                            )
-                        }
-                    }.orEmpty(),
-                    requests = requestArray?.let { array ->
-                        List(array.length()) { index ->
-                            val item = array.optJSONObject(index)
-                            val state = item?.optString("state").orEmpty()
-                            RequestLine(
-                                offsetStartMs = item?.optLong("offset_start_ms") ?: 0L,
-                                method = item?.optString("method").orEmpty(),
-                                url = item?.optString("url").orEmpty().substringBefore('?'),
-                                outcome = if (state == "finished") item?.optInt("status")?.toString().orEmpty() else state,
-                            )
-                        }
-                    }.orEmpty(),
-                )
+                parse(JSONObject(reportFile.readText()))
             } catch (exception: Exception) {
                 null
             }
+        }
+
+        /** Reads the summary out of a report, or returns `null` when the report is not one it can read. */
+        fun parse(json: JSONObject): SessionReportSummary? {
+            val counts = json.optJSONObject("counts") ?: return null
+            val time = json.optJSONObject("time") ?: return null
+            val start = time.optLong("first_frame_utc_ms")
+            if (start == 0L) return null
+            // A report of an earlier format ends at the last frame.
+            val stop = if (time.isNull("capture_stopped_at_utc_ms")) time.optLong("last_frame_utc_ms") else time.optLong("capture_stopped_at_utc_ms")
+            val eventArray = json.optJSONArray("events") ?: return null
+            val requestArray = json.optJSONArray("requests") ?: return null
+            val pendingFromEarlierRun = counts.optInt("requests_still_open_from_an_earlier_app_run")
+            return SessionReportSummary(
+                windowStartUtcMs = start,
+                windowEndUtcMs = stop,
+                stopIsEstimated = time.optBoolean("capture_stopped_is_estimated"),
+                eventsInWindow = counts.optInt("events_in_window"),
+                requestsIncluded = counts.optInt("requests_included"),
+                requestsWithoutResponse = counts.optInt("requests_without_response"),
+                requestsCrossingAnEdge = counts.optInt("requests_started_before_first_frame") + counts.optInt("requests_answered_after_stop"),
+                unattributedRequests = pendingFromEarlierRun + counts.optInt("requests_still_open_not_attributed"),
+                rowsOfOtherApps = counts.optInt("rows_of_other_apps_in_the_same_time"),
+                gapExplanations = json.optJSONArray("coverage_gaps")?.let { array ->
+                    List(array.length()) { index -> array.optJSONObject(index)?.optString("explanation").orEmpty() }
+                }.orEmpty(),
+                events = List(eventArray.length()) { index ->
+                    val item = eventArray.optJSONObject(index)
+                    EventLine(
+                        offsetMs = item?.optLong("offset_ms") ?: 0L,
+                        tag = item?.optString("tag").orEmpty(),
+                        value = item?.optString("value").orEmpty(),
+                    )
+                },
+                requests = List(requestArray.length()) { index ->
+                    val item = requestArray.optJSONObject(index)
+                    val state = item?.optString("state").orEmpty()
+                    RequestLine(
+                        offsetStartMs = item?.optLong("offset_start_ms") ?: 0L,
+                        method = item?.optString("method").orEmpty(),
+                        url = item?.optString("url").orEmpty().substringBefore('?'),
+                        outcome = if (state == SessionReportBuilder.STATE_FINISHED) item?.optInt("status")?.toString().orEmpty() else state,
+                    )
+                },
+            )
         }
     }
 }

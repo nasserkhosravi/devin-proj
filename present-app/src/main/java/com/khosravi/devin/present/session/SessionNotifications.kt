@@ -66,11 +66,11 @@ class SessionNotifications(private val context: Context) {
             .build()
     }
 
-    /** "Record session" for [clientPackage]: tapping it opens Devin's consent screen. */
+    /** "Record session" for the app picked in Devin: tapping it opens Devin's own start screen. */
     fun showStart(clientPackage: String) {
         ensureChannel(START_CHANNEL_ID, R.string.session_start_channel, NotificationManager.IMPORTANCE_LOW)
-        val intent = Intent(context, SessionRequestActivity::class.java)
-            .putExtra(SessionContract.EXTRA_CLIENT_ID, clientPackage)
+        // The intent carries nothing: the start screen records the app the tester picked in Devin.
+        val intent = Intent(context, SessionStartActivity::class.java)
             .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
         val open = PendingIntent.getActivity(
             context,

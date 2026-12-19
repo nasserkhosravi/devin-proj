@@ -16,7 +16,7 @@ import com.khosravi.devin.present.session.SessionContract.STATUS_INVALID_REQUEST
 /**
  * The entry point for session requests from client apps (the `devin-shake` module). It is
  * exported without a permission on purpose: the caller is identified by its UID, which the
- * binder supplies, and then by its signing certificate. See [SessionCallerResolver].
+ * binder supplies, and is accepted only when it is a registered client. See [SessionCallerResolver].
  *
  * The provider holds no data of its own, so `query`, `insert`, `update` and `delete` do nothing.
  */

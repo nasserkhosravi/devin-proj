@@ -49,8 +49,7 @@ object SessionContract {
     /** The notification's Stop action, sent to [SessionActionReceiver]. */
     const val ACTION_STOP = "com.khosravi.devin.present.session.STOP"
 
-    /** Devin's own extras, for starting from a notification and between its own components. */
-    const val EXTRA_CLIENT_ID = "devin.client_id"
+    /** Devin's own extras, between its own components. */
     const val EXTRA_SESSION_ID = "devin.session_id"
 
     val SESSION_URI: Uri = Uri.parse("content://$AUTHORITY")

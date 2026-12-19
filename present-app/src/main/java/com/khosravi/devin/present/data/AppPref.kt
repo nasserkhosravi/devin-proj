@@ -12,6 +12,12 @@ class AppPref @Inject constructor(appContext: Context) {
 
     private val pref = appContext.getSharedPreferences("AppPref", Context.MODE_PRIVATE)
 
+    init {
+        // An earlier Devin version approved callers of the session provider by signing
+        // certificate. That list is not read any more, so a device that keeps it loses it here.
+        if (pref.contains(KEY_OBSOLETE_APPROVED_SESSION_CALLERS)) pref.edit { remove(KEY_OBSOLETE_APPROVED_SESSION_CALLERS) }
+    }
+
     var theme: Int
         get() = pref.getInt(KEY_THEME, AppCompatDelegate.MODE_NIGHT_FOLLOW_SYSTEM)
         set(value) = pref.edit { putInt(KEY_THEME, value) }
@@ -118,18 +124,6 @@ class AppPref @Inject constructor(appContext: Context) {
         pref.edit { putString(clientId.plus("/$KEY_LAST_CONFIRMED_PASSWORD"), password) }
     }
 
-    /** `"<package>|<certificate SHA-256>"` of each client app the tester approved to start a session. */
-    val approvedSessionCallers: Set<String>
-        get() = pref.getStringSet(KEY_APPROVED_SESSION_CALLERS, emptySet()).orEmpty()
-
-    fun setSessionCallerApproved(packageName: String, certificateSha256: String, approved: Boolean) {
-        val entry = "$packageName|$certificateSha256"
-        pref.edit {
-            val current = approvedSessionCallers
-            putStringSet(KEY_APPROVED_SESSION_CALLERS, if (approved) current + entry else current - entry)
-        }
-    }
-
     /** Package id of the client a recording started from Devin itself is attributed to. */
     var sessionTestClientId: String?
         get() = pref.getString(KEY_SESSION_TEST_CLIENT_ID, null)
@@ -156,7 +150,9 @@ class AppPref @Inject constructor(appContext: Context) {
         private const val KEY_RETENTION_DAYS = "RETENTION_DAYS"
         private const val KEY_RETENTION_MAX_COUNT = "RETENTION_MAX_COUNT"
         private const val KEY_LAST_VACUUM_AT = "LAST_VACUUM_AT"
-        private const val KEY_APPROVED_SESSION_CALLERS = "APPROVED_SESSION_CALLERS"
+
+        /** Saved by an earlier Devin version, which approved callers by signing certificate. */
+        private const val KEY_OBSOLETE_APPROVED_SESSION_CALLERS = "APPROVED_SESSION_CALLERS"
         private const val KEY_SESSION_TEST_CLIENT_ID = "SESSION_TEST_CLIENT_ID"
         private const val KEY_SESSION_START_NOTIFICATION = "SESSION_START_NOTIFICATION"
     }

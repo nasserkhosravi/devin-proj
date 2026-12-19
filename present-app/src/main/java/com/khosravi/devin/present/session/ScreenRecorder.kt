@@ -55,6 +55,7 @@ class ScreenRecorder(
     private var firstFrameUtcMs: Long? = null
     private var lastFrameUtcMs: Long? = null
     private var lastProgressSaveAt = 0L
+    private var firstFrameSaved = false
 
     /** The fields below belong to the recorder thread. */
     private var endOfStreamSignaled = false
@@ -171,8 +172,11 @@ class ScreenRecorder(
     }
 
     private fun saveProgressIfNeeded() {
+        if (frameCount == 0) return
         val now = SystemClock.elapsedRealtime()
-        if (frameCount == 0 || now - lastProgressSaveAt < PROGRESS_INTERVAL_MS) return
+        // The first frame is saved as soon as it exists, since it opens the report window.
+        if (firstFrameSaved && now - lastProgressSaveAt < PROGRESS_INTERVAL_MS) return
+        firstFrameSaved = true
         lastProgressSaveAt = now
         controller.saveProgress(
             record.copy(
@@ -192,24 +196,40 @@ class ScreenRecorder(
         }
     }
 
-    /** Releases everything in the reverse order of creation, then hands the result to the controller. */
+    /**
+     * Releases everything in the reverse order of creation, then hands the result to the controller.
+     * The capture stops here: this moment is E, and it closes the report window of the session.
+     */
     private fun finish(failure: String?) {
         if (finished) return
         finished = true
+        // Nothing of the screen reaches the encoder after the virtual display is released.
+        val captureStoppedAtUtcMs = System.currentTimeMillis()
+        val captureStoppedNanos = System.nanoTime()
         // Each release is attempted on its own, since one failure must not leave the rest unreleased.
         runCatching { virtualDisplay?.release() }.onFailure { Log.w(TAG, "The virtual display was not released", it) }
         runCatching { projection.unregisterCallback(this) }
         runCatching { projection.stop() }
-        runCatching { codec?.stop() }
-        runCatching { codec?.release() }
-        runCatching { inputSurface?.release() }
-        // Stopping the muxer writes the file's index. Without it the file does not play.
-        runCatching { if (muxerStarted) muxer?.stop() }.onFailure { Log.w(TAG, "The video file was not closed", it) }
-        runCatching { muxer?.release() }
+        runCatching { codec?.stop() }.onFailure { Log.w(TAG, "The encoder did not stop", it) }
+        runCatching { codec?.release() }.onFailure { Log.w(TAG, "The encoder was not released", it) }
+        runCatching { inputSurface?.release() }.onFailure { Log.w(TAG, "The encoder surface was not released", it) }
+        // Stopping the muxer writes the file's index. Without it the file does not play, so a
+        // failure here is reported with the recording instead of only logged.
+        val fileFailure = runCatching { if (muxerStarted) muxer?.stop() }.exceptionOrNull()
+        if (fileFailure != null) Log.e(TAG, "The video file was not closed", fileFailure)
+        runCatching { muxer?.release() }.onFailure { Log.w(TAG, "The muxer was not released", it) }
 
-        val result = RecordingResult(frameCount, firstFramePtsUs, lastFramePtsUs, firstFrameUtcMs, lastFrameUtcMs)
+        val result = RecordingResult(
+            frameCount,
+            firstFramePtsUs,
+            lastFramePtsUs,
+            firstFrameUtcMs,
+            lastFrameUtcMs,
+            captureStoppedAtUtcMs,
+            captureStoppedNanos,
+        )
         controller.onRecorderDetached(this)
-        controller.onRecordingFinished(sessionId, result, failure)
+        controller.onRecordingFinished(sessionId, result, failure ?: fileFailure?.let { "The video file was not closed, so it cannot play: ${it.message}" })
         controller.onRecordingNotificationCancelled()
         thread.quitSafely()
         service.onRecordingEnded()

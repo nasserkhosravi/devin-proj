@@ -63,8 +63,6 @@ fun SessionScreen(
     pickerOpen: Boolean,
     detail: SessionRecord?,
     clients: List<String>,
-    digests: Map<String, String>,
-    approvedPackages: Set<String>,
     timeText: (Long) -> String,
     durationText: (SessionRecord) -> String,
     sizeText: (SessionRecord) -> String,
@@ -82,7 +80,7 @@ fun SessionScreen(
     onDeleteClick: (SessionRecord) -> Unit,
     onShareClick: (SessionRecord) -> Unit,
     onSaveClick: (SessionRecord) -> Unit,
-    onApprovedChange: (String, Boolean) -> Unit,
+    onBuildReportClick: (SessionRecord) -> Unit,
 ) {
     Scaffold(
         topBar = {
@@ -158,20 +156,6 @@ fun SessionScreen(
                     modifier = Modifier.padding(horizontal = MaterialTheme.spacing.medium, vertical = MaterialTheme.spacing.small),
                 )
             }
-
-            Divider()
-            SectionHeader(stringResource(R.string.session_section_approved_apps))
-            Summary(stringResource(R.string.session_approved_apps_summary))
-            clients.forEach { packageName ->
-                val digest = digests[packageName].orEmpty()
-                SwitchRow(
-                    title = labels[packageName] ?: packageName,
-                    summary = if (digest.isEmpty()) stringResource(R.string.session_app_not_installed)
-                    else stringResource(R.string.session_certificate_format, digest.take(16)),
-                    checked = packageName in approvedPackages,
-                    onCheckedChange = { onApprovedChange(packageName, it) },
-                )
-            }
         }
     }
 
@@ -196,6 +180,7 @@ fun SessionScreen(
             onDeleteClick = { onDeleteClick(detail) },
             onShareClick = { onShareClick(detail) },
             onSaveClick = { onSaveClick(detail) },
+            onBuildReportClick = { onBuildReportClick(detail) },
             onDismiss = onDetailDismiss,
         )
     }
@@ -414,6 +399,7 @@ private fun SessionDetailDialog(
     onDeleteClick: () -> Unit,
     onShareClick: () -> Unit,
     onSaveClick: () -> Unit,
+    onBuildReportClick: () -> Unit,
     onDismiss: () -> Unit,
 ) {
     AlertDialog(
@@ -424,6 +410,7 @@ private fun SessionDetailDialog(
                 DetailLine(stringResource(R.string.session_detail_requested), timeText(record.requestedAtUtcMs))
                 record.recordingStartedAtUtcMs?.let { DetailLine(stringResource(R.string.session_detail_recording_started), timeText(it)) }
                 record.firstFrameUtcMs?.let { DetailLine(stringResource(R.string.session_detail_first_frame), timeText(it)) }
+                record.captureStoppedAtUtcMs?.let { DetailLine(stringResource(R.string.session_detail_capture_stopped), timeText(it)) }
                 record.lastFrameUtcMs?.let { DetailLine(stringResource(R.string.session_detail_last_frame), timeText(it)) }
                 record.stopRequestedAtUtcMs?.let { DetailLine(stringResource(R.string.session_detail_stop_requested), timeText(it)) }
                 DetailLine(stringResource(R.string.session_detail_frames), record.frameCount.toString())
@@ -436,8 +423,15 @@ private fun SessionDetailDialog(
                 // A cancelled session has no report: nothing of it was recorded.
                 if (report != null) {
                     ReportSection(record, report, timeText)
-                } else if (record.state == SessionState.READY || record.state == SessionState.INCOMPLETE) {
+                } else if (record.state == SessionState.FINALIZING || record.state == SessionState.RECORDING) {
+                    // The report is built once the capture stopped and the last lines arrived. Opening this
+                    // screen does not make it build sooner.
                     Summary(stringResource(R.string.session_report_building))
+                } else if (record.state == SessionState.READY || record.state == SessionState.INCOMPLETE) {
+                    // An ended session without a report: its build failed, or Devin was stopped before it.
+                    Summary(stringResource(R.string.session_report_failed))
+                    record.reportFailure?.let { Text(text = it, style = MaterialTheme.typography.bodySmall) }
+                    TextButton(onClick = onBuildReportClick) { Text(stringResource(R.string.session_action_build_report)) }
                 }
             }
         },
@@ -474,7 +468,7 @@ private fun ReportSection(record: SessionRecord, report: SessionReportSummary, t
             style = MaterialTheme.typography.titleSmall,
             color = MaterialTheme.colorScheme.primary,
         )
-        if (report.incomplete) {
+        if (record.state == SessionState.INCOMPLETE) {
             Text(
                 text = stringResource(R.string.session_report_incomplete_warning),
                 style = MaterialTheme.typography.bodySmall,
@@ -484,15 +478,12 @@ private fun ReportSection(record: SessionRecord, report: SessionReportSummary, t
         if (report.windowStartUtcMs > 0 && report.windowEndUtcMs > 0) {
             DetailLine(stringResource(R.string.session_report_window), stringResource(R.string.session_report_window_format, timeText(report.windowStartUtcMs), timeText(report.windowEndUtcMs)))
         }
+        if (report.stopIsEstimated) Summary(stringResource(R.string.session_report_stop_estimated))
         DetailLine(stringResource(R.string.session_report_event_lines), report.eventsInWindow.toString())
-        if (report.eventsArrivedAfterLastFrame > 0) {
-            Summary(stringResource(R.string.session_report_late_events, report.eventsArrivedAfterLastFrame))
-        }
         report.events.take(REVIEW_LINE_LIMIT).forEach { event ->
             Text(
                 text = "${offsetText(event.offsetMs)}  ${event.tag}  ${event.value.take(REVIEW_VALUE_LENGTH)}",
                 style = MaterialTheme.typography.bodySmall,
-                color = if (event.late) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.onSurface,
             )
         }
         if (report.events.size > REVIEW_LINE_LIMIT) Summary(stringResource(R.string.session_report_more_lines, report.events.size - REVIEW_LINE_LIMIT))
@@ -500,6 +491,7 @@ private fun ReportSection(record: SessionRecord, report: SessionReportSummary, t
         DetailLine(stringResource(R.string.session_report_request_lines), report.requestsIncluded.toString())
         if (report.requestsWithoutResponse > 0) Summary(stringResource(R.string.session_report_pending_requests, report.requestsWithoutResponse))
         if (report.requestsCrossingAnEdge > 0) Summary(stringResource(R.string.session_report_crossing_requests, report.requestsCrossingAnEdge))
+        if (report.unattributedRequests > 0) Summary(stringResource(R.string.session_report_prior_run_requests, report.unattributedRequests))
         report.requests.take(REVIEW_LINE_LIMIT).forEach { request ->
             Text(
                 text = "${offsetText(request.offsetStartMs)}  ${request.method}  ${request.url}  ${requestOutcomeText(request.outcome)}",

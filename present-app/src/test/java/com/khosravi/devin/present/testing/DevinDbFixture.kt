@@ -3,6 +3,7 @@ package com.khosravi.devin.present.testing
 import android.content.ContentValues
 import android.content.Context
 import android.database.sqlite.SQLiteDatabase
+import androidx.room.Room
 import androidx.sqlite.db.SupportSQLiteDatabase
 import com.khosravi.devin.write.room.ClientTable
 import com.khosravi.devin.write.room.DevinDB
@@ -14,9 +15,22 @@ object DevinDbFixture {
 
     /** Closes and forgets the process-wide [DevinDB] singleton so the next test starts from a fresh file. */
     fun resetSingleton() {
+        setSingleton(null)
+    }
+
+    /**
+     * Replaces the process-wide [DevinDB] with an empty in-memory database that also answers on the
+     * main thread. Robolectric runs a provider's query on the thread that asks, where Android runs
+     * it on a binder thread, so a screen that reads the log store from the main thread needs this.
+     */
+    fun useInMemory(context: Context) {
+        setSingleton(Room.inMemoryDatabaseBuilder(context.applicationContext, DevinDB::class.java).allowMainThreadQueries().build())
+    }
+
+    private fun setSingleton(database: DevinDB?) {
         val field = DevinDB::class.java.getDeclaredField("sInstance").apply { isAccessible = true }
         (field.get(null) as DevinDB?)?.close()
-        field.set(null, null)
+        field.set(null, database)
     }
 
     fun db(context: Context): SupportSQLiteDatabase = DevinDB.getInstance(context).openHelper.writableDatabase

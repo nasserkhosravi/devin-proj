@@ -68,8 +68,18 @@ enum class StopReason {
  * - `recordingStarted*` is the clock reference of the recording: [recordingStartedAtUtcMs] is the
  *   wall clock and [recordingStartedNanos] the monotonic clock, read together when capture
  *   starts. A frame's `*PtsUs` is on the same monotonic clock.
- * - `firstFrame*` and `lastFrame*` are taken when the encoder delivered the frame, which is
+ * - `firstFrame*` is S, the first frame the encoder wrote. It opens the report window. It is
  *   later than the moment the frame was on screen, by the encoder's delay.
+ * - `captureStopped*` is E, the moment the screen capture stopped. It closes the report window:
+ *   a line logged at E or later is not in the report. It is `null` when Devin's process ended
+ *   before the capture stopped.
+ * - `lastFrame*` is the last frame the encoder wrote. A screen that does not change produces no
+ *   frames, so it can be long before E. It gives the length of the video and is not an end.
+ * - `videoClosed` says that the video file was closed and checked. A session that recorded
+ *   frames stays open until then; the report of a session is built only after it.
+ * - `reportFailure` says why an ended session has no report: its build failed, or did not
+ *   finish in time. It is cleared when a checked report exists. It is kept apart from
+ *   [detail], which says what happened to the recording itself.
  */
 data class SessionRecord(
     val sessionId: String,
@@ -88,21 +98,36 @@ data class SessionRecord(
     val recordingStartedNanos: Long? = null,
     val firstFrameUtcMs: Long? = null,
     val firstFramePtsUs: Long? = null,
+    val captureStoppedAtUtcMs: Long? = null,
+    val captureStoppedNanos: Long? = null,
     val lastFrameUtcMs: Long? = null,
     val lastFramePtsUs: Long? = null,
     val frameCount: Int = 0,
     val videoSizeBytes: Long = 0,
+    val videoClosed: Boolean = false,
     val stopRequestedAtUtcMs: Long? = null,
     val stopReason: StopReason? = null,
     val state: SessionState = SessionState.PENDING_CONSENT,
     val detail: String? = null,
+    val reportFailure: String? = null,
 ) {
     val isActive: Boolean
         get() = state.isActive
 
+    /** Whether all that is missing from this session is its report. */
+    val waitsOnlyForReport: Boolean
+        get() = state == SessionState.FINALIZING || (state.isOver && state != SessionState.CANCELLED && reportFailure != null)
+
     /** Whether the video file holds frames and can be offered to the tester. */
     val hasVideo: Boolean
         get() = (state == SessionState.READY || state == SessionState.INCOMPLETE) && frameCount > 0 && videoSizeBytes > 0
+
+    /**
+     * Whether the video file was closed and checked. A session saved by an earlier Devin version,
+     * which did not record this, is over and holds frames: its file counts as closed.
+     */
+    val isVideoClosed: Boolean
+        get() = videoClosed || (state != SessionState.CANCELLED && frameCount > 0 && (state == SessionState.READY || state == SessionState.INCOMPLETE))
 
     /** Video length as written in the file, from the first to the last frame. */
     val videoDurationMs: Long?
@@ -132,14 +157,18 @@ data class SessionRecord(
         put(KEY_RECORDING_STARTED_NANOS, recordingStartedNanos)
         put(KEY_FIRST_FRAME_UTC_MS, firstFrameUtcMs)
         put(KEY_FIRST_FRAME_PTS_US, firstFramePtsUs)
+        put(KEY_CAPTURE_STOPPED_AT_UTC_MS, captureStoppedAtUtcMs)
+        put(KEY_CAPTURE_STOPPED_NANOS, captureStoppedNanos)
         put(KEY_LAST_FRAME_UTC_MS, lastFrameUtcMs)
         put(KEY_LAST_FRAME_PTS_US, lastFramePtsUs)
         put(KEY_FRAME_COUNT, frameCount)
         put(KEY_VIDEO_SIZE_BYTES, videoSizeBytes)
+        put(KEY_VIDEO_CLOSED, videoClosed)
         put(KEY_STOP_REQUESTED_AT_UTC_MS, stopRequestedAtUtcMs)
         put(KEY_STOP_REASON, stopReason?.name)
         put(KEY_STATE, state.name)
         put(KEY_DETAIL, detail)
+        put(KEY_REPORT_FAILURE, reportFailure)
     }
 
     companion object {
@@ -162,16 +191,20 @@ data class SessionRecord(
                 recordingStartedNanos = json.optLongOrNull(KEY_RECORDING_STARTED_NANOS),
                 firstFrameUtcMs = json.optLongOrNull(KEY_FIRST_FRAME_UTC_MS),
                 firstFramePtsUs = json.optLongOrNull(KEY_FIRST_FRAME_PTS_US),
+                captureStoppedAtUtcMs = json.optLongOrNull(KEY_CAPTURE_STOPPED_AT_UTC_MS),
+                captureStoppedNanos = json.optLongOrNull(KEY_CAPTURE_STOPPED_NANOS),
                 lastFrameUtcMs = json.optLongOrNull(KEY_LAST_FRAME_UTC_MS),
                 lastFramePtsUs = json.optLongOrNull(KEY_LAST_FRAME_PTS_US),
                 frameCount = json.optInt(KEY_FRAME_COUNT),
                 videoSizeBytes = json.optLong(KEY_VIDEO_SIZE_BYTES),
+                videoClosed = json.optBoolean(KEY_VIDEO_CLOSED),
                 stopRequestedAtUtcMs = json.optLongOrNull(KEY_STOP_REQUESTED_AT_UTC_MS),
                 stopReason = json.optStringOrNull(KEY_STOP_REASON)?.let { reason ->
                     enumValueOrDefault(reason, StopReason.ERROR)
                 },
                 state = enumValueOrDefault(json.optString(KEY_STATE), SessionState.PENDING_CONSENT),
                 detail = json.optStringOrNull(KEY_DETAIL),
+                reportFailure = json.optStringOrNull(KEY_REPORT_FAILURE),
             )
         }
 
@@ -198,13 +231,17 @@ data class SessionRecord(
         private const val KEY_RECORDING_STARTED_NANOS = "recording_started_nanos"
         private const val KEY_FIRST_FRAME_UTC_MS = "first_frame_utc_ms"
         private const val KEY_FIRST_FRAME_PTS_US = "first_frame_pts_us"
+        private const val KEY_CAPTURE_STOPPED_AT_UTC_MS = "capture_stopped_at_utc_ms"
+        private const val KEY_CAPTURE_STOPPED_NANOS = "capture_stopped_nanos"
         private const val KEY_LAST_FRAME_UTC_MS = "last_frame_utc_ms"
         private const val KEY_LAST_FRAME_PTS_US = "last_frame_pts_us"
         private const val KEY_FRAME_COUNT = "frame_count"
         private const val KEY_VIDEO_SIZE_BYTES = "video_size_bytes"
+        private const val KEY_VIDEO_CLOSED = "video_closed"
         private const val KEY_STOP_REQUESTED_AT_UTC_MS = "stop_requested_at_utc_ms"
         private const val KEY_STOP_REASON = "stop_reason"
         private const val KEY_STATE = "state"
         private const val KEY_DETAIL = "detail"
+        private const val KEY_REPORT_FAILURE = "report_failure"
     }
 }

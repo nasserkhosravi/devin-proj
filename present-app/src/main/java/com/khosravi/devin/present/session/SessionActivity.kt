@@ -28,7 +28,7 @@ import java.util.Date
 /**
  * Devin's session screen: where a tester starts a recording without shaking, follows the active
  * session, stops it, reviews or shares the report of a finished session, plays or deletes past
- * recordings, and decides which apps may start sessions.
+ * recordings.
  */
 class SessionActivity : BaseActivity(), SessionController.Listener {
 
@@ -38,8 +38,6 @@ class SessionActivity : BaseActivity(), SessionController.Listener {
     private var summaries by mutableStateOf<Map<String, SessionReportSummary>>(emptyMap())
     private var clients by mutableStateOf<List<String>>(emptyList())
     private var labels by mutableStateOf<Map<String, String>>(emptyMap())
-    private var digests by mutableStateOf<Map<String, String>>(emptyMap())
-    private var approvedPackages by mutableStateOf<Set<String>>(emptySet())
     private var testClientId by mutableStateOf<String?>(null)
     private var startNotificationEnabled by mutableStateOf(false)
     private var notificationsEnabled by mutableStateOf(true)
@@ -78,8 +76,6 @@ class SessionActivity : BaseActivity(), SessionController.Listener {
                     pickerOpen = pickerOpen,
                     detail = detail,
                     clients = clients,
-                    digests = digests,
-                    approvedPackages = approvedPackages,
                     timeText = ::timeText,
                     durationText = ::durationText,
                     sizeText = ::sizeText,
@@ -97,7 +93,7 @@ class SessionActivity : BaseActivity(), SessionController.Listener {
                     onDeleteClick = ::delete,
                     onShareClick = ::share,
                     onSaveClick = ::saveCopy,
-                    onApprovedChange = ::setApproved,
+                    onBuildReportClick = ::buildReport,
                 )
             }
         }
@@ -129,28 +125,29 @@ class SessionActivity : BaseActivity(), SessionController.Listener {
         launch(Dispatchers.IO) {
             val clientPackages = ClientContentProvider.getClientList(this@SessionActivity).map { it.packageId }
             val newLabels = clientPackages.associateWith(::clientLabel)
-            val newDigests = clientPackages.associateWith { controller.certificateDigestOf(it).orEmpty() }
-            val newApproved = clientPackages.filterTo(HashSet()) { controller.isCallerApproved(it) }
             val newSessions = controller.sessions()
+            // The reports that exist are shown. One that is missing is not built here: a report is
+            // built once, after the capture stopped, unless the tester asks for it again.
             val newSummaries = HashMap<String, SessionReportSummary>()
-            newSessions.filter { it.state == SessionState.READY || it.state == SessionState.INCOMPLETE }.forEach { record ->
-                // A session that ended without a report, for example while an older Devin was installed, gets it now.
-                if (controller.reportSummary(record.sessionId) == null) runCatching { controller.buildReport(record.sessionId) }
-                controller.reportSummary(record.sessionId)?.let { newSummaries[record.sessionId] = it }
-            }
+            newSessions.forEach { record -> controller.reportSummary(record.sessionId)?.let { newSummaries[record.sessionId] = it } }
             withContext(Dispatchers.Main) {
                 clients = clientPackages
                 labels = newLabels
-                digests = newDigests
-                approvedPackages = newApproved
                 sessions = newSessions
                 summaries = newSummaries
+                // A session whose detail is open follows its changes, as when its report is built again.
+                detail = detail?.let { open -> newSessions.firstOrNull { it.sessionId == open.sessionId } }
                 pendingDetailId?.let { id -> newSessions.firstOrNull { it.sessionId == id } }?.let { record ->
                     pendingDetailId = null
                     detail = record
                 }
             }
         }
+    }
+
+    /** The tester asks for the report of a session that ended without one. */
+    private fun buildReport(record: SessionRecord) {
+        controller.buildReport(record.sessionId)
     }
 
     private fun pickTestClient(packageName: String) {
@@ -167,17 +164,8 @@ class SessionActivity : BaseActivity(), SessionController.Listener {
     }
 
     private fun startRecording() {
-        val clientId = testClientId
-        if (clientId == null) {
-            Toast.makeText(this, R.string.session_pick_test_app_first, Toast.LENGTH_LONG).show()
-            return
-        }
-        val record = controller.startFromDevin(clientId)
-        if (record == null) {
-            Toast.makeText(this, R.string.session_already_active, Toast.LENGTH_LONG).show()
-            return
-        }
-        startActivity(Intent(this, SessionRequestActivity::class.java).putExtra(EXTRA_SESSION_ID, record.sessionId))
+        // The start screen reads the app picked in Devin and creates the session for it.
+        startActivity(Intent(this, SessionStartActivity::class.java))
     }
 
     private fun play(record: SessionRecord) {
@@ -247,14 +235,6 @@ class SessionActivity : BaseActivity(), SessionController.Listener {
                 Toast.makeText(this@SessionActivity, R.string.session_report_save_failed, Toast.LENGTH_LONG).show()
             }
         }
-    }
-
-    private fun setApproved(packageName: String, approved: Boolean) {
-        if (digests[packageName].isNullOrEmpty()) {
-            Toast.makeText(this, R.string.session_app_not_installed, Toast.LENGTH_LONG).show()
-            return
-        }
-        controller.setCallerApproved(packageName, approved)
     }
 
     private fun requestNotifications() {

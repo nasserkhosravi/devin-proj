@@ -222,7 +222,6 @@
     <string name="session_delete_active">This session is still active and can\'t be deleted</string>
     <string name="session_no_video_player">No app can play this video</string>
     <string name="session_video_missing">The video of this session is missing</string>
-    <string name="session_app_not_installed">This app is not installed on this device</string>
     <string name="session_active_title">Session for %1$s</string>
     <string name="session_state_format">%1$s · since %2$s</string>
     <string name="session_notification_unavailable_title">Devin\'s notifications are off</string>
@@ -237,6 +236,7 @@
     <string name="session_detail_recording_started">Recording started</string>
     <string name="session_detail_first_frame">First frame</string>
     <string name="session_detail_last_frame">Last frame</string>
+    <string name="session_detail_capture_stopped">Screen capture stopped</string>
     <string name="session_detail_stop_requested">Stop requested</string>
     <string name="session_detail_frames">Frames</string>
     <string name="session_detail_video_length">Video length</string>
@@ -261,9 +261,6 @@
     <string name="session_reason_max_duration">Maximum recording length reached</string>
     <string name="session_reason_process_death">Devin was stopped before the session ended</string>
     <string name="session_reason_error">Recording error</string>
-    <string name="session_section_approved_apps">Apps allowed to start recordings</string>
-    <string name="session_approved_apps_summary">An app with the Devin shake module may start a recording only when its signing certificate is approved here, or when it is the certificate Devin is signed with.</string>
-    <string name="session_certificate_format">Certificate SHA-256 %1$s…</string>
     <string name="session_consent_title">Record a QA session</string>
     <string name="session_consent_waiting_title">%1$s asked Devin to record the screen</string>
     <string name="session_consent_waiting_body">Android is asking whether Devin may record your screen. Nothing is recorded until you approve it. To stop later, use the Stop action in Devin\'s notification.</string>
@@ -283,11 +280,14 @@
     <string name="session_report_text">%1$d events and %2$d requests. Tap to review the report</string>
     <string name="session_report_section">Report</string>
     <string name="session_report_building">The report is being prepared. Open this session again in a few seconds.</string>
+    <string name="session_report_failed">The report could not be built. The reason is in the detail of this session.</string>
+    <string name="session_action_build_report">Build the report again</string>
+    <string name="session_report_stop_estimated">Devin was stopped before the screen capture ended, so the end of the recording is an estimate.</string>
+    <string name="session_report_prior_run_requests">Requests still open that an earlier run of the app left behind, not listed: %1$d</string>
     <string name="session_report_incomplete_warning">Incomplete session: the recording did not end the way you asked. The report covers what was recorded.</string>
     <string name="session_report_window">Recording window</string>
     <string name="session_report_window_format">%1$s to %2$s</string>
     <string name="session_report_events">Events in the recording: %1$d</string>
-    <string name="session_report_late_events">Arrived after the last frame, not verified: %1$d</string>
     <string name="session_report_requests">Requests in the recording: %1$d</string>
     <string name="session_report_pending_requests">Requests without a response: %1$d</string>
     <string name="session_report_crossing_requests">Requests that cross the start or the end: %1$d</string>
