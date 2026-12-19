@@ -2,9 +2,9 @@ package com.khosravi.devin.shake
 
 import android.app.Activity
 import android.app.Application
+import android.content.ActivityNotFoundException
 import android.content.Context
 import android.content.Intent
-import android.content.ActivityNotFoundException
 import android.content.pm.PackageInfo
 import android.content.pm.PackageManager
 import android.hardware.Sensor
@@ -22,10 +22,11 @@ import java.util.concurrent.atomic.AtomicInteger
 
 /**
  * Runs shake detection for [DevinShake]. Everything it does runs on its own handler thread,
- * except starting the Devin consent screen, which must run on the main thread.
+ * except starting the Devin consent screen, which must run on the main thread. No call to the
+ * Devin App and no listener call is ever made on the main thread.
  *
  * A shake sends one request to the Devin App. From then on, and until Devin reports that the
- * session it started is over, shakes are ignored.
+ * session it started is over, or stops answering, shakes are ignored.
  */
 internal class ShakeController(
     private val app: Application,
@@ -35,24 +36,32 @@ internal class ShakeController(
     private val handler = Handler(thread.looper)
     private val mainHandler = Handler(Looper.getMainLooper())
     private val sensorManager = app.getSystemService(Context.SENSOR_SERVICE) as SensorManager
-    private val verifier = DevinVerifier(app.packageManager, config.trustedDevinCertificates)
+    private val verifier = DevinVerifier(app.packageManager)
     private val detector = ShakeDetector(THRESHOLD_G, MIN_SHAKE_INTERVAL_MS, ::onShake)
     private val lifecycle = HostLifecycle()
     private val syncRunnable = Runnable { sync() }
+
+    /** The callbacks [start] registers with the app. The tests of this module call them by hand. */
+    internal val lifecycleCallbacks: Application.ActivityLifecycleCallbacks get() = lifecycle
 
     /** Changed on the main thread, read from every thread. */
     private val resumedActivityCount = AtomicInteger(0)
     private var resumedActivity: WeakReference<Activity>? = null
 
-    /** The fields below belong to the handler thread. */
+    /** `started` is read and written by the thread that calls [start] and [stop]. */
+    @Volatile
     private var started = false
+
+    /** The fields below belong to the handler thread. */
     private var sensorRegistered = false
+    private var sensorMissingReported = false
 
     /** `false` from a shake until Devin reports that the session it started is over. */
     private var armed = true
 
     /** The request of the last accepted shake, which is followed with `getSessionState`. */
     private var followedRequestId: String? = null
+    private var followedSinceElapsedMs = 0L
     private var hostRunId: String? = null
 
     /** Does nothing outside the main process: a shake needs a resumed Activity of this app. */
@@ -92,7 +101,14 @@ internal class ShakeController(
     private fun registerSensor() {
         if (sensorRegistered) return
         // A device without an accelerometer stays usable; it only never reports a shake.
-        val accelerometer = sensorManager.getDefaultSensor(Sensor.TYPE_ACCELEROMETER) ?: return
+        val accelerometer = sensorManager.getDefaultSensor(Sensor.TYPE_ACCELEROMETER)
+        if (accelerometer == null) {
+            if (!sensorMissingReported) {
+                sensorMissingReported = true
+                emit(DevinShakeEvent.Failed(DevinShakeEvent.REASON_NO_ACCELEROMETER))
+            }
+            return
+        }
         sensorRegistered = sensorManager.registerListener(detector, accelerometer, SensorManager.SENSOR_DELAY_UI, handler)
     }
 
@@ -102,17 +118,20 @@ internal class ShakeController(
         sensorRegistered = false
     }
 
-    private fun onShake() {
+    /** Called by [ShakeDetector] on the handler thread. */
+    internal fun onShake() {
         if (!armed || resumedActivityCount.get() == 0) return
         armed = false
         emit(DevinShakeEvent.ShakeDetected())
 
+        // Nothing is sent to an app that cannot take a session request.
+        verifier.unavailableReason()?.let { reason ->
+            fail(reason)
+            return
+        }
+
         val requestId = UUID.randomUUID().toString()
         val response = try {
-            if (verifier.trustedDevinPackage() == null) {
-                fail(REASON_DEVIN_NOT_TRUSTED)
-                return
-            }
             app.contentResolver.call(
                 SessionContract.SESSION_URI,
                 SessionContract.METHOD_START,
@@ -121,11 +140,17 @@ internal class ShakeController(
             )
         } catch (exception: Exception) {
             Log.w(TAG, "The session request could not be sent", exception)
-            fail(REASON_REQUEST_FAILED)
+            fail(DevinShakeEvent.REASON_REQUEST_FAILED)
             return
         }
 
+        // No answer, or one without a status, is not a protocol status: the request failed.
         val status = response?.getString(SessionContract.KEY_STATUS)
+        if (status == null) {
+            Log.w(TAG, "Devin gave no status for session request $requestId")
+            fail(DevinShakeEvent.REASON_REQUEST_FAILED)
+            return
+        }
         val detail = response?.getString(SessionContract.KEY_DETAIL)
         when (status) {
             SessionContract.STATUS_OK -> onAccepted(requestId, response?.getString(SessionContract.KEY_SESSION_ID))
@@ -135,12 +160,9 @@ internal class ShakeController(
                 emit(DevinShakeEvent.RequestRejected(status, detail))
                 rearmLater(RETRY_INTERVAL_MS)
             }
-            SessionContract.STATUS_EXPIRED -> {
-                emit(DevinShakeEvent.RequestRejected(status, detail))
-                rearmLater(COOLDOWN_MS)
-            }
+            // `EXPIRED`, `OUTDATED`, `UNAUTHORIZED`, `INVALID_REQUEST`, or any other status.
             else -> {
-                emit(DevinShakeEvent.RequestRejected(status ?: STATUS_MISSING, detail))
+                emit(DevinShakeEvent.RequestRejected(status, detail))
                 rearmLater(COOLDOWN_MS)
             }
         }
@@ -148,22 +170,24 @@ internal class ShakeController(
 
     private fun onAccepted(requestId: String, sessionId: String?) {
         followedRequestId = requestId
+        followedSinceElapsedMs = SystemClock.elapsedRealtime()
         mainHandler.post {
             // The host lost the foreground on the way: Devin must not show its consent screen.
-            if (resumedActivityCount.get() == 0) {
-                abandonOnHandlerThread(requestId, REASON_HOST_NOT_IN_FOREGROUND)
+            val activity = resumedActivity?.get()
+            if (resumedActivityCount.get() == 0 || activity == null) {
+                handler.post { abandon(requestId, DevinShakeEvent.REASON_HOST_NOT_IN_FOREGROUND) }
                 return@post
             }
             try {
-                resumedActivity?.get()?.startActivity(Intent().apply {
+                activity.startActivity(Intent().apply {
                     component = SessionContract.SESSION_COMPONENT
                     putExtra(SessionContract.KEY_REQUEST_ID, requestId)
                     // Devin's screen has no task affinity, so it opens in a task of its own and
                     // leaves this app's task unchanged.
                     addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                }) ?: throw ActivityNotFoundException("No resumed Activity")
+                })
             } catch (exception: ActivityNotFoundException) {
-                abandonOnHandlerThread(requestId, REASON_DEVIN_ACTIVITY_MISSING)
+                handler.post { abandon(requestId, DevinShakeEvent.REASON_DEVIN_ACTIVITY_MISSING) }
                 return@post
             }
             handler.post {
@@ -173,8 +197,11 @@ internal class ShakeController(
         }
     }
 
-    /** Called on the handler thread when [requestId] was accepted but must not become a session. */
-    private fun abandonOnHandlerThread(requestId: String, reason: String) {
+    /**
+     * [requestId] was accepted but must not become a session. Runs on the handler thread, so that
+     * the call to Devin keeps off the main thread.
+     */
+    private fun abandon(requestId: String, reason: String) {
         followedRequestId = null
         cancel(requestId)
         fail(reason)
@@ -183,17 +210,42 @@ internal class ShakeController(
     /** Asks Devin about the last started session. Re-arms once Devin reports it is over. */
     private fun sync() {
         val requestId = followedRequestId ?: return
-        val state = queryState(requestId)
-        when {
-            // Devin cannot be reached now. Ask again later, and stay disarmed meanwhile.
-            state == null -> scheduleSync()
-            state in SessionContract.ACTIVE_STATES -> scheduleSync()
-            else -> {
+        verifier.unavailableReason()?.let { reason ->
+            // Devin was removed or replaced while the session was followed.
+            followedRequestId = null
+            fail(reason)
+            return
+        }
+        when (val answer = queryState(requestId)) {
+            // Devin cannot be reached now. Ask again later, and stay disarmed meanwhile, but not
+            // forever: after SYNC_GIVE_UP_MS without an answer, a new shake may ask again.
+            null -> if (SystemClock.elapsedRealtime() - followedSinceElapsedMs >= SYNC_GIVE_UP_MS) {
+                followedRequestId = null
+                fail(DevinShakeEvent.REASON_SESSION_STATE_UNAVAILABLE)
+            } else {
+                scheduleSync()
+            }
+            // A protocol answer, such as `OUTDATED`, or `NOT_FOUND` when Devin has no record of the
+            // request. There is no session to follow.
+            is Answer.Rejected -> {
                 followedRequestId = null
                 armed = true
-                emit(DevinShakeEvent.SessionState(state))
+                emit(DevinShakeEvent.RequestRejected(answer.status, answer.detail))
+            }
+            // A session state. It ends the follow unless Devin still owns the session.
+            is Answer.State -> if (answer.name in SessionContract.ACTIVE_STATES) {
+                scheduleSync()
+            } else {
+                followedRequestId = null
+                armed = true
+                emit(DevinShakeEvent.SessionState(answer.name))
             }
         }
+    }
+
+    private sealed interface Answer {
+        class State(val name: String) : Answer
+        class Rejected(val status: String, val detail: String?) : Answer
     }
 
     private fun scheduleSync() {
@@ -201,9 +253,9 @@ internal class ShakeController(
         handler.postDelayed(syncRunnable, SYNC_INTERVAL_MS)
     }
 
-    private fun queryState(requestId: String): String? {
+    /** Devin's answer about [requestId]: a session state, a protocol status, or `null` when Devin did not answer. */
+    private fun queryState(requestId: String): Answer? {
         val response = try {
-            if (verifier.trustedDevinPackage() == null) return SessionContract.STATUS_NOT_FOUND
             app.contentResolver.call(
                 SessionContract.SESSION_URI,
                 SessionContract.METHOD_STATE,
@@ -217,17 +269,17 @@ internal class ShakeController(
         } catch (exception: Exception) {
             Log.w(TAG, "The session state could not be read", exception)
             null
-        }
-        val status = response?.getString(SessionContract.KEY_STATUS) ?: return null
-        return if (status == SessionContract.STATUS_OK) {
-            response.getString(SessionContract.KEY_SESSION_STATE) ?: SessionContract.STATUS_NOT_FOUND
-        } else {
-            status
+        } ?: return null
+        val status = response.getString(SessionContract.KEY_STATUS) ?: return null
+        return when (status) {
+            SessionContract.STATUS_OK -> response.getString(SessionContract.KEY_SESSION_STATE)?.let { Answer.State(it) }
+            else -> Answer.Rejected(status, response.getString(SessionContract.KEY_DETAIL))
         }
     }
 
     /** Tells Devin to drop [requestId]. Fails silently: an unconsumed request expires by itself. */
     private fun cancel(requestId: String) {
+        if (verifier.unavailableReason() != null) return
         try {
             app.contentResolver.call(
                 SessionContract.SESSION_URI,
@@ -243,8 +295,8 @@ internal class ShakeController(
         }
     }
 
-    private fun fail(reason: String) {
-        emit(DevinShakeEvent.Failed(reason))
+    private fun fail(reason: String, detail: String? = null) {
+        emit(DevinShakeEvent.Failed(reason, detail))
         rearmLater(COOLDOWN_MS)
     }
 
@@ -295,6 +347,9 @@ internal class ShakeController(
         }
     }
 
+    /** Runs [block] on the controller's thread, where its state lives. Used by the tests of this module. */
+    internal fun runOnThread(block: () -> Unit) = handler.post(block)
+
     private inner class HostLifecycle : Application.ActivityLifecycleCallbacks {
         override fun onActivityResumed(activity: Activity) {
             resumedActivityCount.incrementAndGet()
@@ -321,11 +376,6 @@ internal class ShakeController(
 
     private companion object {
         private const val TAG = "DevinShake"
-        private const val STATUS_MISSING = "NO_RESPONSE"
-        private const val REASON_DEVIN_NOT_TRUSTED = "devin_not_trusted"
-        private const val REASON_REQUEST_FAILED = "request_failed"
-        private const val REASON_HOST_NOT_IN_FOREGROUND = "host_not_in_foreground"
-        private const val REASON_DEVIN_ACTIVITY_MISSING = "devin_activity_missing"
 
         /** Gravity multiple above which an accelerometer sample counts as fast. */
         private const val THRESHOLD_G = 2.7f
@@ -341,6 +391,9 @@ internal class ShakeController(
 
         /** Time to wait before asking Devin again whether the session is over. */
         private const val SYNC_INTERVAL_MS = 3_000L
+
+        /** How long Devin may leave the question about a session unanswered before the follow ends. */
+        private const val SYNC_GIVE_UP_MS = 30_000L
     }
 }
 

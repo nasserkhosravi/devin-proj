@@ -32,16 +32,25 @@ internal object SessionContract {
     const val KEY_SESSION_ID = "devin.session_id"
     const val KEY_SESSION_STATE = "devin.session_state"
     const val KEY_DETAIL = "devin.detail"
+    /** The range of protocol versions a Devin App accepts. Sent with `OUTDATED`. */
+    const val KEY_MIN_PROTOCOL_VERSION = "devin.min_protocol_version"
+    const val KEY_MAX_PROTOCOL_VERSION = "devin.max_protocol_version"
 
+    /** Status codes: answers about a call, never the state of a session. */
     const val STATUS_OK = "OK"
     const val STATUS_EXPIRED = "EXPIRED"
     const val STATUS_DUPLICATE = "DUPLICATE"
     const val STATUS_OUTDATED = "OUTDATED"
     const val STATUS_UNAUTHORIZED = "UNAUTHORIZED"
     const val STATUS_NOT_FOUND = "NOT_FOUND"
+    /** The call could not be read: a key is missing or has the wrong type. */
+    const val STATUS_INVALID_REQUEST = "INVALID_REQUEST"
 
     /** Session states in which Devin still owns the request, so no new one may be sent. */
     val ACTIVE_STATES = setOf("pending_consent", "recording", "finalizing")
+
+    /** Every session state a Devin App of this protocol reports. */
+    val KNOWN_STATES = ACTIVE_STATES + setOf("ready", "incomplete", "cancelled")
 
     val SESSION_URI: Uri = Uri.parse("content://$SESSION_AUTHORITY")
     val SESSION_COMPONENT = ComponentName(DEVIN_PACKAGE, SESSION_ACTIVITY)

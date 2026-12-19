@@ -10,12 +10,12 @@ no overlay and no permission.
 ## What it does
 
 1. Listens to the accelerometer in the main process, and only while an Activity of the host app is resumed.
-2. On a shake, checks that the installed Devin App is one of the builds the host trusts, by package name and signing certificate.
+2. On a shake, checks that the Devin App is installed and has the parts that take a session request.
 3. Sends one request to the Devin App's session provider and receives a session id.
 4. Opens the Devin consent screen once, from the resumed Activity.
 5. Ignores further shakes until the Devin App reports that the session is over.
 
-The host app keeps working normally when the Devin App is not installed, when its certificate is not trusted, or when the device has no accelerometer.
+The host app keeps working normally when the Devin App is not installed, when it is older than session recording, or when the device has no accelerometer. Each case is reported to the [listener](#listener), so the tester learns why a shake did nothing.
 
 ## Add the module
 
@@ -31,8 +31,6 @@ Start it once, from `Application.onCreate`:
 DevinShake.init(
     application,
     DevinShakeConfig(
-        // SHA-256 of the Devin App's signing certificate, as `apksigner verify --print-certs` prints it.
-        devinCertificates = listOf("EC:FE:45:…"),
         // Flavor and build type of this app. Devin stores it with the session.
         hostBuildLabel = "DevCloudQADebug",
         // Optional. Receives what the module does, for diagnostics. Never called on the main thread.
@@ -43,6 +41,29 @@ DevinShake.init(
 
 Include the module only in the builds that may record sessions. An excluded build that has no
 dependency on the module contains none of its code.
+
+The module asks for no signing setup: it does not check which signing certificate the Devin App
+was built with.
+
+## Listener
+
+A `DevinShakeListener` receives `DevinShakeEvent` objects on the module's own thread, never on
+the main thread:
+
+| Event | Meaning |
+|---|---|
+| `ShakeDetected` | A shake was recognized while an Activity of the host app was in the foreground. |
+| `SessionLaunched(requestId, sessionId)` | The Devin App accepted the request and its consent screen was opened. |
+| `SessionState(state)` | The session the request became moved to `state`, one of the session states below. Sent once per state. |
+| `RequestRejected(status, detail)` | The Devin App answered with a protocol status (`DUPLICATE`, `EXPIRED`, `OUTDATED`, `UNAUTHORIZED`, `INVALID_REQUEST`, `NOT_FOUND`, or one added later). No session was started. |
+| `Failed(reason, detail)` | The request could not lead to a recording. `reason` is one of the constants of `DevinShakeEvent`: `devin_not_installed`, `devin_outdated`, `request_failed`, `host_not_in_foreground`, `devin_activity_missing`, `no_accelerometer`, `session_state_unavailable`. |
+
+A session state and a protocol status are different things and are never reported as each other:
+a status says what became of a request, a state says where a session is.
+
+After a failure or a rejection the module waits 1.5 seconds, and after a `DUPLICATE` answer 3
+seconds, before another shake can send a request. A session that is still active, in any state,
+keeps further shakes from asking again until the Devin App reports that it is over.
 
 ## Rollback
 
@@ -68,9 +89,12 @@ Both sides follow the same names, kept in `SessionContract` of this module and o
 | Cancel | `cancelSession` with `protocol_version`, `request_id` | `status` |
 
 Every key carries the prefix `devin.`. Status codes are `OK`, `EXPIRED`, `DUPLICATE`, `OUTDATED`,
-`UNAUTHORIZED` and `NOT_FOUND`. Session states are `pending_consent`, `recording`, `finalizing`,
-`ready`, `incomplete` and `cancelled`.
+`UNAUTHORIZED`, `NOT_FOUND` and `INVALID_REQUEST`. Session states are `pending_consent`,
+`recording`, `finalizing`, `ready`, `incomplete` and `cancelled`. A status always comes in
+`devin.status`; a session state comes in `devin.session_state` and only with the status `OK`.
 
 - A request is valid for 10 seconds, measured on the elapsed realtime clock that all processes on the device share.
-- The Devin App identifies the caller by its UID and signing certificate. Nothing in the request is trusted as identity.
+- The Devin App identifies the caller by its binder UID, and accepts it only when exactly one of the UID's packages is an app that has written logs to Devin before. Nothing in the request is trusted as identity.
 - The module checks the Devin App before it sends anything. A request is never sent to an app that only holds Devin's package name or provider authority.
+- A Devin App without the session provider or the consent screen is reported as `devin_outdated`, and nothing is sent to it. A Devin App of a later protocol answers `OUTDATED` with `devin.min_protocol_version` and `devin.max_protocol_version`; the module reports it as a rejection.
+- A session state the module does not know is reported as it is named.
