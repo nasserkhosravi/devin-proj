@@ -13,6 +13,7 @@ import com.khosravi.devin.present.present.ExportViewModel
 import com.khosravi.devin.present.present.http.HttpDetailViewModel
 import com.khosravi.devin.present.present.ReaderViewModel
 import com.khosravi.devin.present.launcher.DeeplinkScanner
+import com.khosravi.devin.present.launcher.HomeScreenShortcuts
 import com.khosravi.devin.present.launcher.LaunchRepository
 import com.khosravi.devin.present.launcher.LauncherViewModel
 import java.lang.IllegalArgumentException
@@ -27,6 +28,7 @@ class ViewModelFactory(
     private val appPref: AppPref,
     private val launchRepository: LaunchRepository,
     private val deeplinkScanner: DeeplinkScanner,
+    private val homeScreenShortcuts: HomeScreenShortcuts,
 ) : ViewModelProvider.Factory {
 
     override fun <T : ViewModel> create(modelClass: Class<T>): T {
@@ -44,7 +46,7 @@ class ViewModelFactory(
             }
 
             modelClass.isAssignableFrom(LauncherViewModel::class.java) -> {
-                LauncherViewModel(application, cacheRepo, launchRepository, deeplinkScanner) as T
+                LauncherViewModel(application, cacheRepo, launchRepository, deeplinkScanner, homeScreenShortcuts) as T
             }
 
             else -> throw IllegalArgumentException()

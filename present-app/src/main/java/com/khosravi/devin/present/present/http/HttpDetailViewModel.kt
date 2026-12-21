@@ -12,6 +12,7 @@ import com.khosravi.devin.present.data.http.HttpLogDetailData
 import com.khosravi.devin.present.data.LogId
 import com.khosravi.devin.present.date.CalendarProxy
 import com.khosravi.devin.present.requestJsonFileUriToSave
+import com.khosravi.devin.present.writeOrSaveFileIntent
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -56,6 +57,12 @@ class HttpDetailViewModel(
         val dateTime = calendarProxy.getFormattedCurrentDateTime()
         val fileName = createJsonFileNameForExport(dateTime)
         return requestJsonFileUriToSave(fileName)
+    }
+
+    fun createIntentForResponseBodySave(data: HttpLogDetailData): Intent {
+        val target = httpResponseSaveTarget(data.responseBodyMimeType)
+        val fileName = createBodyFileNameForExport(calendarProxy.getFormattedCurrentDateTime(), target.extension)
+        return writeOrSaveFileIntent(fileName, target.mimeType)
     }
 
 }

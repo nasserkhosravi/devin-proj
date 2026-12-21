@@ -1,6 +1,7 @@
 package com.khosravi.devin.present.di
 
 import com.khosravi.devin.present.launcher.DeeplinkScanner
+import com.khosravi.devin.present.launcher.HomeScreenShortcuts
 import com.khosravi.devin.present.launcher.LaunchRepository
 
 import android.app.Application
@@ -28,9 +29,10 @@ class ViewModelModule {
         appPref: AppPref,
         launchRepository: LaunchRepository,
         deeplinkScanner: DeeplinkScanner,
+        homeScreenShortcuts: HomeScreenShortcuts,
     ) = ViewModelFactory(
         application, calendar, filterRepository, filterUsageRepository, cacheRepository, userSettings, appPref,
-        launchRepository, deeplinkScanner,
+        launchRepository, deeplinkScanner, homeScreenShortcuts,
     )
 
 }
