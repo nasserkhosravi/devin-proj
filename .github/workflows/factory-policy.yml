@@ -1,0 +1,36 @@
+name: Factory policy
+
+on:
+  pull_request:
+    branches: [main, '*-release-*']
+
+permissions:
+  contents: read
+
+jobs:
+  factory-policy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Check branch route and component scope
+        env:
+          BASE: ${{ github.base_ref }}
+          HEAD_BRANCH: ${{ github.head_ref }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+        run: |
+          policy=scripts/factory/check_policy.py
+          # Use the target's policy once installed. Bootstrap from the proposed
+          # workflow only on branches that do not yet have the checker.
+          if git cat-file -e "$BASE_SHA:$policy"; then
+            git show "$BASE_SHA:$policy" > "$RUNNER_TEMP/check_policy.py"
+            policy="$RUNNER_TEMP/check_policy.py"
+          fi
+          flags=()
+          if [[ "$HEAD_REPO" != "$GITHUB_REPOSITORY" ]]; then flags+=(--fork); fi
+          python3 -I "$policy" "${flags[@]}" -- "$BASE" "$HEAD_BRANCH" "$BASE_SHA" "$HEAD_SHA"

@@ -1,0 +1,42 @@
+name: Feature
+description: Propose a change for one Devin component.
+body:
+  - type: dropdown
+    id: component
+    attributes:
+      label: Component
+      options: [presenter, write, write-okhttp, lib-har, skill]
+    validations:
+      required: true
+  - type: input
+    id: release
+    attributes:
+      label: Target release branch
+      description: Enter the confirmed branch or "undecided" for owner triage.
+      placeholder: presenter-release-4.12.0
+    validations:
+      required: true
+  - type: textarea
+    attributes:
+      label: "User problem"
+    validations:
+      required: true
+  - type: textarea
+    attributes:
+      label: "Desired behavior"
+    validations:
+      required: true
+  - type: textarea
+    attributes:
+      label: "Out of scope"
+    validations:
+      required: true
+  - type: textarea
+    attributes:
+      label: "Acceptance criteria"
+      description: List observable outcomes and an edge case. Remove secrets and personal data.
+    validations:
+      required: true
+  - type: textarea
+    attributes:
+      label: "Dependencies and related issues"
