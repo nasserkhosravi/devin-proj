@@ -1,0 +1,47 @@
+name: Bug
+description: Report reproducible incorrect behavior.
+body:
+  - type: dropdown
+    id: component
+    attributes:
+      label: Component
+      options: [presenter, write, write-okhttp, lib-har, skill]
+    validations:
+      required: true
+  - type: input
+    id: release
+    attributes:
+      label: Target release branch
+      description: Enter the confirmed branch or "undecided" for owner triage.
+      placeholder: presenter-release-4.12.0
+    validations:
+      required: true
+  - type: textarea
+    attributes:
+      label: "Device, Android API and affected version"
+    validations:
+      required: true
+  - type: textarea
+    attributes:
+      label: "Steps to reproduce"
+    validations:
+      required: true
+  - type: textarea
+    attributes:
+      label: "Expected behavior"
+    validations:
+      required: true
+  - type: textarea
+    attributes:
+      label: "Actual behavior"
+    validations:
+      required: true
+  - type: textarea
+    attributes:
+      label: "Acceptance criteria"
+      description: List observable outcomes and an edge case. Remove secrets and personal data.
+    validations:
+      required: true
+  - type: textarea
+    attributes:
+      label: "Dependencies and related issues"
