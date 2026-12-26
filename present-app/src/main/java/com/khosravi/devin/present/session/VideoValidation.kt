@@ -40,21 +40,38 @@ internal object VideoValidation {
     }
 
     /**
-     * Whether a sample of the selected track can be read. A track without a sample, as a file
-     * whose encoder failed before its first frame, ends the track at once.
+     * Whether a non-empty sample of the selected track can be read. A track without a sample,
+     * or one whose first sample is truncated or throws while being read, is rejected so that
+     * an unplayable file is never marked ready or exported.
      *
-     * Android refusing to hand out a sample, as into a buffer it finds too small, is not taken
-     * for an empty file: the track was found and the file is given the benefit of the doubt, as
-     * it was before samples were read. Only a track that ends before its first sample is rejected.
+     * When the track omitted [MediaFormat.KEY_MAX_INPUT_SIZE] and a large keyframe exceeds the
+     * default buffer, one retry is made at [MAX_SAMPLE_BUFFER_BYTES].
      */
-    private fun hasSample(extractor: MediaExtractor, format: MediaFormat): Boolean = try {
-        // The track says how large its largest sample is: a buffer of that size takes any frame.
+    private fun hasSample(extractor: MediaExtractor, format: MediaFormat): Boolean {
         val largestSample = if (format.containsKey(MediaFormat.KEY_MAX_INPUT_SIZE)) format.getInteger(MediaFormat.KEY_MAX_INPUT_SIZE) else 0
-        val bufferBytes = largestSample.takeIf { it > 0 }?.coerceAtMost(MAX_SAMPLE_BUFFER_BYTES) ?: DEFAULT_SAMPLE_BUFFER_BYTES
+        val initialBufferBytes = largestSample.takeIf { it > 0 }?.coerceAtMost(MAX_SAMPLE_BUFFER_BYTES) ?: DEFAULT_SAMPLE_BUFFER_BYTES
+        return try {
+            readFirstSample(extractor, initialBufferBytes)
+        } catch (exception: IllegalArgumentException) {
+            if (initialBufferBytes >= MAX_SAMPLE_BUFFER_BYTES) {
+                Log.w("VideoValidation", "A frame of the video could not be read within the maximum sample buffer", exception)
+                false
+            } else {
+                try {
+                    readFirstSample(extractor, MAX_SAMPLE_BUFFER_BYTES)
+                } catch (retryException: Exception) {
+                    Log.w("VideoValidation", "A frame of the video could not be read on retry", retryException)
+                    false
+                }
+            }
+        } catch (exception: Exception) {
+            Log.w("VideoValidation", "A frame of the video could not be read", exception)
+            false
+        }
+    }
+
+    private fun readFirstSample(extractor: MediaExtractor, bufferBytes: Int): Boolean {
         val buffer = ByteBuffer.allocateDirect(bufferBytes)
-        extractor.readSampleData(buffer, 0) >= 0 && extractor.sampleTime >= 0L
-    } catch (exception: Exception) {
-        Log.w("VideoValidation", "A frame of the video could not be read; its track is taken as found", exception)
-        true
+        return extractor.readSampleData(buffer, 0) > 0 && extractor.sampleTime >= 0L
     }
 }

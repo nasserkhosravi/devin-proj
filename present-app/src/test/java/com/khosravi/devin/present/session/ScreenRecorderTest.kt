@@ -75,8 +75,8 @@ class ScreenRecorderTest {
     }
 
     /** A session whose screen is being recorded, as the recorder, the tester and Devin see it. */
-    private fun recording(): String {
-        val started = controller.startFromRequest(SessionRequestFixture.request(), CLIENT_UID)
+    private fun recording(requestId: String = SessionRequestFixture.REQUEST_ID): String {
+        val started = controller.startFromRequest(SessionRequestFixture.request(requestId = requestId), CLIENT_UID)
         assertEquals(SessionContract.STATUS_OK, started.getString(KEY_STATUS))
         val sessionId = started.getString(KEY_SESSION_ID)!!
         controller.onConsentGranted(controller.takeForConsent(requestId = null, sessionId = sessionId)!!.sessionId)
@@ -281,6 +281,236 @@ class ScreenRecorderTest {
         assertEquals(2, incomplete.frameCount)
         assertEquals(1, capture.closes.get())
         assertEquals(1, capture.stops.get())
+    }
+
+    @Test
+    @org.robolectric.annotation.Config(shadows = [TrackableMuxerShadow::class, TrackableCodecShadow::class, TrackableProjectionShadow::class])
+    fun `android screen capture releases allocated muxer when virtual display setup fails before startFile`() {
+        TrackableMuxerShadow.reset()
+        TrackableCodecShadow.reset()
+        TrackableProjectionShadow.reset()
+        TrackableProjectionShadow.displayFailure = SecurityException("MediaProjection token expired")
+
+        val sessionId = recording()
+        val service = org.robolectric.Robolectric.setupService(RecordingService::class.java)
+        val projection = org.robolectric.shadow.api.Shadow.newInstanceOf(android.media.projection.MediaProjection::class.java)
+        val androidCapture = AndroidScreenCapture(service, projection, controller.videoFile(sessionId))
+        val newRecorder = ScreenRecorder(controller, controller.session(sessionId)!!, androidCapture) {
+            endedNotifications.incrementAndGet()
+        }
+        recorder = newRecorder
+        controller.onRecorderAttached(newRecorder)
+        newRecorder.start()
+
+        val cancelled = ended(sessionId)
+        await { endedNotifications.get().takeIf { it == 1 } }
+        assertEquals(SessionState.CANCELLED, cancelled.state)
+        assertEquals(1, TrackableMuxerShadow.constructed.get())
+        assertEquals("Muxer must never call stop() before start()", 0, TrackableMuxerShadow.stopped.get())
+        assertEquals("Allocated muxer leaked when virtual display creation failed", 1, TrackableMuxerShadow.released.get())
+        assertEquals(1, TrackableCodecShadow.released.get())
+        assertEquals(1, TrackableProjectionShadow.stopped.get())
+
+        // Recovery after failure: a fresh session still records cleanly.
+        val nextSessionId = recording(requestId = "0c9b8a7d-6e5f-4321-9fed-cba987654321")
+        capture = FakeScreenCapture()
+        recorderFor(nextSessionId)
+        twoFrames(nextSessionId)
+        controller.requestStop(nextSessionId, StopReason.USER)
+        capture.produce(FakeScreenCapture.Frame(3_000_000L, endOfStream = true))
+        assertEquals(SessionState.READY, ended(nextSessionId).state)
+    }
+
+    @Test
+    @org.robolectric.annotation.Config(shadows = [TrackableMuxerShadow::class, TrackableCodecShadow::class, TrackableProjectionShadow::class])
+    fun `android screen capture releases muxer on early stop or projection revocation before first format change`() {
+        TrackableMuxerShadow.reset()
+        TrackableCodecShadow.reset()
+        TrackableProjectionShadow.reset()
+
+        val sessionId = recording()
+        val service = org.robolectric.Robolectric.setupService(RecordingService::class.java)
+        val projection = org.robolectric.shadow.api.Shadow.newInstanceOf(android.media.projection.MediaProjection::class.java)
+        val androidCapture = AndroidScreenCapture(service, projection, controller.videoFile(sessionId))
+        val newRecorder = ScreenRecorder(controller, controller.session(sessionId)!!, androidCapture) {
+            endedNotifications.incrementAndGet()
+        }
+        androidCapture.onCaptureStopped = { controller.requestStop(sessionId, StopReason.SYSTEM_REVOKED) }
+        recorder = newRecorder
+        controller.onRecorderAttached(newRecorder)
+        newRecorder.start()
+        await { TrackableMuxerShadow.constructed.get().takeIf { it == 1 } }
+
+        // Projection is revoked and repeated Stop is requested before any output format/frame arrives.
+        TrackableProjectionShadow.lastCallback?.onStop()
+        controller.requestStop(sessionId, StopReason.USER)
+        controller.requestStop(sessionId, StopReason.USER)
+
+        val cancelled = ended(sessionId)
+        await { endedNotifications.get().takeIf { it == 1 } }
+        assertEquals(SessionState.CANCELLED, cancelled.state)
+        assertEquals(StopReason.SYSTEM_REVOKED, cancelled.stopReason)
+        assertEquals(0, TrackableMuxerShadow.stopped.get())
+        assertEquals("Allocated muxer leaked on early revocation/stop before fileStarted", 1, TrackableMuxerShadow.released.get())
+        assertEquals(1, TrackableCodecShadow.released.get())
+    }
+}
+
+@org.robolectric.annotation.Implements(android.media.MediaMuxer::class)
+class TrackableMuxerShadow {
+
+    @org.robolectric.annotation.Implementation
+    protected fun __constructor__(path: String, format: Int) {
+        constructed.incrementAndGet()
+    }
+
+    @org.robolectric.annotation.Implementation
+    protected fun addTrack(format: MediaFormat): Int = 0
+
+    @org.robolectric.annotation.Implementation
+    protected fun start() {
+        started.incrementAndGet()
+    }
+
+    @org.robolectric.annotation.Implementation
+    protected fun stop() {
+        check(started.get() > 0) { "MediaMuxer.stop() called before start()" }
+        stopped.incrementAndGet()
+    }
+
+    @org.robolectric.annotation.Implementation
+    protected fun release() {
+        released.incrementAndGet()
+    }
+
+    companion object {
+        val constructed = AtomicInteger()
+        val started = AtomicInteger()
+        val stopped = AtomicInteger()
+        val released = AtomicInteger()
+
+        fun reset() {
+            constructed.set(0)
+            started.set(0)
+            stopped.set(0)
+            released.set(0)
+        }
+    }
+}
+
+@org.robolectric.annotation.Implements(MediaCodec::class)
+class TrackableCodecShadow {
+
+    @org.robolectric.annotation.Implementation
+    protected fun configure(
+        format: MediaFormat?,
+        surface: android.view.Surface?,
+        crypto: android.media.MediaCrypto?,
+        flags: Int,
+    ) = Unit
+
+    @org.robolectric.annotation.Implementation
+    protected fun createInputSurface(): android.view.Surface =
+        org.robolectric.shadow.api.Shadow.newInstanceOf(android.view.Surface::class.java)
+
+    @org.robolectric.annotation.Implementation
+    protected fun start() {
+        started.incrementAndGet()
+    }
+
+    @org.robolectric.annotation.Implementation
+    protected fun dequeueOutputBuffer(info: MediaCodec.BufferInfo, timeoutUs: Long): Int =
+        if (eosSignaled) {
+            info.set(0, 0, 0L, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
+            0
+        } else {
+            MediaCodec.INFO_TRY_AGAIN_LATER
+        }
+
+    @org.robolectric.annotation.Implementation
+    protected fun releaseOutputBuffer(index: Int, render: Boolean) = Unit
+
+    @org.robolectric.annotation.Implementation
+    protected fun signalEndOfInputStream() {
+        eosSignaled = true
+    }
+
+    @org.robolectric.annotation.Implementation
+    protected fun stop() {
+        stopped.incrementAndGet()
+    }
+
+    @org.robolectric.annotation.Implementation
+    protected fun release() {
+        released.incrementAndGet()
+    }
+
+    companion object {
+        @JvmStatic
+        @org.robolectric.annotation.Implementation
+        protected fun createEncoderByType(type: String): MediaCodec =
+            org.robolectric.shadow.api.Shadow.newInstanceOf(MediaCodec::class.java)
+
+        @Volatile
+        var eosSignaled = false
+        val started = AtomicInteger()
+        val stopped = AtomicInteger()
+        val released = AtomicInteger()
+
+        fun reset() {
+            eosSignaled = false
+            started.set(0)
+            stopped.set(0)
+            released.set(0)
+        }
+    }
+}
+
+@org.robolectric.annotation.Implements(android.media.projection.MediaProjection::class)
+class TrackableProjectionShadow {
+
+    @org.robolectric.annotation.Implementation
+    protected fun registerCallback(callback: android.media.projection.MediaProjection.Callback, handler: Handler?) {
+        lastCallback = callback
+    }
+
+    @org.robolectric.annotation.Implementation
+    protected fun unregisterCallback(callback: android.media.projection.MediaProjection.Callback) {
+        if (lastCallback === callback) lastCallback = null
+    }
+
+    @org.robolectric.annotation.Implementation
+    protected fun createVirtualDisplay(
+        name: String,
+        width: Int,
+        height: Int,
+        dpi: Int,
+        flags: Int,
+        surface: android.view.Surface?,
+        callback: android.hardware.display.VirtualDisplay.Callback?,
+        handler: Handler?,
+    ): android.hardware.display.VirtualDisplay? {
+        displayFailure?.let { throw it }
+        return org.robolectric.shadow.api.Shadow.newInstanceOf(android.hardware.display.VirtualDisplay::class.java)
+    }
+
+    @org.robolectric.annotation.Implementation
+    protected fun stop() {
+        stopped.incrementAndGet()
+    }
+
+    companion object {
+        @Volatile
+        var displayFailure: RuntimeException? = null
+        @Volatile
+        var lastCallback: android.media.projection.MediaProjection.Callback? = null
+        val stopped = AtomicInteger()
+
+        fun reset() {
+            displayFailure = null
+            lastCallback = null
+            stopped.set(0)
+        }
     }
 }
 

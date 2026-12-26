@@ -80,9 +80,13 @@ internal class AndroidScreenCapture(
 ) : ScreenCapture {
 
     private var codec: MediaCodec? = null
+    private var codecStarted = false
     private var muxer: MediaMuxer? = null
+    private var muxerStarted = false
     private var virtualDisplay: VirtualDisplay? = null
     private var inputSurface: Surface? = null
+    private var callbackRegistered = false
+    private var projectionStopped = false
 
     /** Ends the capture when Android ends the projection, on the thread the capture was started with. */
     private val callback = object : MediaProjection.Callback() {
@@ -93,31 +97,38 @@ internal class AndroidScreenCapture(
     var onCaptureStopped: () -> Unit = {}
 
     override fun start(callbackThread: Handler) {
-        projection.registerCallback(callback, callbackThread)
-        val (width, height) = outputSize()
-        val format = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, width, height).apply {
-            setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
-            setInteger(MediaFormat.KEY_BIT_RATE, bitRate(width, height))
-            setInteger(MediaFormat.KEY_FRAME_RATE, FRAME_RATE)
-            setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, KEY_FRAME_INTERVAL_SECONDS)
+        try {
+            projection.registerCallback(callback, callbackThread)
+            callbackRegistered = true
+            val (width, height) = outputSize()
+            val format = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, width, height).apply {
+                setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
+                setInteger(MediaFormat.KEY_BIT_RATE, bitRate(width, height))
+                setInteger(MediaFormat.KEY_FRAME_RATE, FRAME_RATE)
+                setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, KEY_FRAME_INTERVAL_SECONDS)
+            }
+            val newCodec = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
+            codec = newCodec
+            newCodec.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+            val surface = newCodec.createInputSurface() ?: throw IllegalStateException("The encoder gave no input surface")
+            inputSurface = surface
+            newCodec.start()
+            codecStarted = true
+            muxer = MediaMuxer(videoFile.path, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
+            virtualDisplay = projection.createVirtualDisplay(
+                "DevinSession",
+                width,
+                height,
+                service.resources.displayMetrics.densityDpi,
+                DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
+                surface,
+                null,
+                callbackThread,
+            ) ?: throw IllegalStateException("Android created no virtual display")
+        } catch (exception: Exception) {
+            stopCapture()
+            throw exception
         }
-        val newCodec = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
-        codec = newCodec
-        newCodec.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
-        val surface = newCodec.createInputSurface() ?: throw IllegalStateException("The encoder gave no input surface")
-        inputSurface = surface
-        newCodec.start()
-        muxer = MediaMuxer(videoFile.path, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
-        virtualDisplay = projection.createVirtualDisplay(
-            "DevinSession",
-            width,
-            height,
-            service.resources.displayMetrics.densityDpi,
-            DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
-            surface,
-            null,
-            callbackThread,
-        )
     }
 
     override fun dequeueOutput(info: MediaCodec.BufferInfo, timeoutUs: Long): Int =
@@ -126,8 +137,10 @@ internal class AndroidScreenCapture(
     override fun outputFormat(): MediaFormat = codec!!.outputFormat
 
     override fun startFile(format: MediaFormat): Int {
-        val trackIndex = muxer!!.addTrack(format)
-        muxer!!.start()
+        val activeMuxer = muxer ?: throw IllegalStateException("The video muxer is not open")
+        val trackIndex = activeMuxer.addTrack(format)
+        activeMuxer.start()
+        muxerStarted = true
         return trackIndex
     }
 
@@ -153,20 +166,50 @@ internal class AndroidScreenCapture(
 
     override fun stopCapture() {
         // Nothing of the screen reaches the encoder after the virtual display is released.
-        runCatching { virtualDisplay?.release() }.onFailure { Log.w(TAG, "The virtual display was not released", it) }
-        runCatching { projection.unregisterCallback(callback) }
-        runCatching { projection.stop() }
-        runCatching { codec?.stop() }.onFailure { Log.w(TAG, "The encoder did not stop", it) }
-        runCatching { codec?.release() }.onFailure { Log.w(TAG, "The encoder was not released", it) }
-        runCatching { inputSurface?.release() }.onFailure { Log.w(TAG, "The encoder surface was not released", it) }
+        virtualDisplay?.let { display ->
+            virtualDisplay = null
+            runCatching { display.release() }.onFailure { Log.w(TAG, "The virtual display was not released", it) }
+        }
+        if (callbackRegistered) {
+            callbackRegistered = false
+            runCatching { projection.unregisterCallback(callback) }
+        }
+        if (!projectionStopped) {
+            projectionStopped = true
+            runCatching { projection.stop() }
+        }
+        codec?.let { activeCodec ->
+            codec = null
+            if (codecStarted) {
+                codecStarted = false
+                runCatching { activeCodec.stop() }.onFailure { Log.w(TAG, "The encoder did not stop", it) }
+            }
+            runCatching { activeCodec.release() }.onFailure { Log.w(TAG, "The encoder was not released", it) }
+        }
+        inputSurface?.let { surface ->
+            inputSurface = null
+            runCatching { surface.release() }.onFailure { Log.w(TAG, "The encoder surface was not released", it) }
+        }
+        // If setup failed or recording stopped before startFile(), closeFile() will not run; release the unstarted muxer here once.
+        if (!muxerStarted) {
+            muxer?.let { unstartedMuxer ->
+                muxer = null
+                runCatching { unstartedMuxer.release() }.onFailure { Log.w(TAG, "The muxer was not released", it) }
+            }
+        }
     }
 
     override fun closeFile() {
+        val activeMuxer = muxer ?: return
+        muxer = null
         try {
             // Stopping the muxer writes the file's index. Without it the file does not play.
-            muxer?.stop()
+            if (muxerStarted) {
+                muxerStarted = false
+                activeMuxer.stop()
+            }
         } finally {
-            runCatching { muxer?.release() }.onFailure { Log.w(TAG, "The muxer was not released", it) }
+            runCatching { activeMuxer.release() }.onFailure { Log.w(TAG, "The muxer was not released", it) }
         }
     }
 
