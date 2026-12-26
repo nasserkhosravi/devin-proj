@@ -929,6 +929,259 @@ class SessionCompletionTest {
         assertNotNull(started)
         probe.shutdownNow()
     }
+
+    // --- Step 2 regressions: terminal save failures, sustained disk-full, companion validation ---
+
+    @Test
+    fun `a failed final READY save after report publication does not mark the session incomplete and reconciles when writable`() {
+        val refusing = RefusingStore(app.filesDir.resolve("sessions"))
+        store = refusing
+        newController(store = refusing)
+        val sessionId = recording()
+        // Refuse only the first terminal READY save after report.json and network.har are published.
+        val readyFailuresLeft = java.util.concurrent.atomic.AtomicInteger(1)
+        refusing.predicate = { candidate ->
+            candidate.state == SessionState.READY && readyFailuresLeft.getAndDecrement() > 0
+        }
+
+        stopByTester(sessionId)
+
+        val ready = await { controller.session(sessionId)?.takeIf { it.state == SessionState.READY } }
+        assertNull("A transient terminal save failure left reportFailure set", ready.reportFailure)
+        assertEquals(SessionState.READY.name, reportSessionOf(store.reportFile(sessionId)).getString("state"))
+        ZipFile(controller.sharePackage(ready)).use { zip ->
+            assertEquals(setOf("network.har", "report.json", "screen.mp4"), zip.entries().asSequence().map { it.name }.toSet())
+        }
+    }
+
+    @Test
+    fun `sustained storage failure after report publication blocks misleading READY export and survives timeout without throwing`() {
+        val refusing = RefusingStore(app.filesDir.resolve("sessions"))
+        store = refusing
+        newController(store = refusing)
+        val sessionId = recording()
+        // Let FINALIZING save, then fail all terminal state writes after report.json is published.
+        refusing.predicate = { candidate -> candidate.state.isOver }
+
+        stopByTester(sessionId)
+        await { store.reportFile(sessionId).takeIf { it.isFile } }
+
+        // Durable session.json on disk is still FINALIZING, so exporting as READY must be refused.
+        val forgedReady = controller.session(sessionId)!!.asEnded()
+        val earlyExportFailure = try {
+            controller.sharePackage(forgedReady)
+            null
+        } catch (exception: SessionExportException) {
+            exception
+        }
+        assertNotNull("Export succeeded while durable session state could not be saved", earlyExportFailure)
+
+        // Advance main looper past FINALIZING_TIMEOUT_MS: staleCheckRunnable must not throw on main thread.
+        shadowOf(Looper.getMainLooper()).idleFor(java.time.Duration.ofSeconds(70))
+        assertNull("Timed-out session kept blocking new sessions under sustained disk-full", controller.activeSession())
+
+        // Still cannot export a misleading READY package while disk refuses state reconciliation.
+        val postTimeoutExportFailure = try {
+            controller.sharePackage(forgedReady)
+            null
+        } catch (exception: SessionExportException) {
+            exception
+        }
+        assertNotNull("Export succeeded with mismatched durable state after timeout", postTimeoutExportFailure)
+
+        // Once disk accepts writes again, the already-valid artifact set reconciles cleanly to READY.
+        refusing.acceptAll()
+        val ready = await { controller.session(sessionId)?.takeIf { it.state == SessionState.READY && it.reportFailure == null } }
+        assertEquals(SessionState.READY, store.load(sessionId)!!.state)
+        ZipFile(controller.sharePackage(ready)).use { zip ->
+            assertEquals(SessionState.READY.name, JSONObject(zip.getInputStream(zip.getEntry("report.json")).readBytes().toString(Charsets.UTF_8)).getJSONObject("session").getString("state"))
+        }
+    }
+
+    @Test
+    fun `sustained storage failure when report building fails handles error-report save failure and recovers`() {
+        val refusing = RefusingStore(app.filesDir.resolve("sessions"))
+        store = refusing
+        newController(store = refusing)
+        val sessionId = recording()
+        source.readError = "database is locked"
+        refusing.predicate = { candidate -> candidate.state == SessionState.INCOMPLETE }
+
+        stopByTester(sessionId)
+        Thread.sleep(120L)
+
+        // Main-thread timeout runnable must not throw even when saving INCOMPLETE keeps failing.
+        shadowOf(Looper.getMainLooper()).idleFor(java.time.Duration.ofSeconds(70))
+        assertNull(controller.activeSession())
+        assertEquals(SessionState.INCOMPLETE, controller.session(sessionId)!!.state)
+
+        // Once storage takes writes again, durable session.json records INCOMPLETE with reportFailure.
+        refusing.acceptAll()
+        val persisted = await { store.load(sessionId)?.takeIf { it.state == SessionState.INCOMPLETE } }
+        assertNotNull(persisted.reportFailure)
+
+        // Restart recovery rebuilds the report once the log store recovers.
+        source.readError = null
+        newController(store = refusing)
+        controller.recoverInterruptedSessions()
+        val recovered = await { controller.session(sessionId)?.takeIf { it.state == SessionState.READY } }
+        assertNull(recovered.reportFailure)
+    }
+
+    @Test
+    fun `recovery and export reject missing truncated swapped stale or mismatched HAR files while preserving valid empty traffic`() {
+        // 1. Valid empty traffic (0 requests) is accepted without rebuild on recovery and exported cleanly.
+        val emptyId = recording()
+        stopByTester(emptyId)
+        val emptyReady = ended(emptyId)
+        ZipFile(controller.sharePackage(emptyReady)).use { zip ->
+            assertEquals(setOf("network.har", "report.json", "screen.mp4"), zip.entries().asSequence().map { it.name }.toSet())
+        }
+        val emptyAsksBefore = source.asks.size
+        store.save(emptyReady.copy(state = SessionState.FINALIZING))
+        newController()
+        controller.recoverInterruptedSessions()
+        assertEquals(SessionState.READY, ended(emptyId).state)
+        assertEquals("Valid empty traffic triggered an unnecessary rebuild", emptyAsksBefore, source.asks.size)
+
+        // 2. Legacy pre-v3 empty-traffic HAR without pages or har_sha256 remains accepted.
+        val legacyReport = JSONObject(store.reportFile(emptyId).readText()).apply {
+            put("format_version", 2)
+            optJSONObject("files")?.remove("har_sha256")
+        }
+        store.reportFile(emptyId).writeText(legacyReport.toString(2))
+        store.harFile(emptyId).writeText("{\"log\":{\"version\":\"1.2\",\"entries\":[]}}")
+        ZipFile(controller.sharePackage(controller.session(emptyId)!!)).use { zip ->
+            assertNotNull(zip.getEntry("network.har"))
+        }
+
+        // 3. Build a session with 1 request to test missing, truncated, swapped, count-mismatched and row-mismatched HARs.
+        newController()
+        val now = System.currentTimeMillis()
+        source.requests = listOf(request(501, now - 15_000L, now - 12_000L))
+        val sessionId = controller.startFromRequest(SessionRequestFixture.request(requestId = "req-with-har"), CLIENT_UID)
+            .getString(KEY_SESSION_ID)!!
+        controller.onConsentGranted(controller.takeForConsent(requestId = null, sessionId = sessionId)!!.sessionId)
+        recorder = FakeRecorder(sessionId)
+        controller.onRecorderAttached(recorder)
+        stopByTester(sessionId)
+        val ready = ended(sessionId)
+        val validHarText = store.harFile(sessionId).readText()
+
+        val corruptHarCases = listOf<Pair<String, () -> Unit>>(
+            "missing HAR" to { store.harFile(sessionId).delete() },
+            "truncated HAR" to { store.harFile(sessionId).writeText(validHarText.take(validHarText.length / 2)) },
+            "swapped empty HAR of another session" to {
+                val swapped = JSONObject(store.harFile(emptyId).readText()).apply {
+                    getJSONObject("log").put(
+                        "pages",
+                        org.json.JSONArray().put(JSONObject().put("id", "session_other-id").put("title", "QA session of $CLIENT")),
+                    )
+                }
+                store.harFile(sessionId).writeText(swapped.toString(2))
+            },
+            "swapped non-empty HAR of another session" to {
+                val swapped = validHarText.replace("session_$sessionId", "session_other-id")
+                    .replace("Devin session $sessionId", "Devin session other-id")
+                store.harFile(sessionId).writeText(swapped)
+            },
+            "mismatched request count" to {
+                val zeroEntries = JSONObject(validHarText).apply {
+                    getJSONObject("log").put("entries", org.json.JSONArray())
+                }
+                store.harFile(sessionId).writeText(zeroEntries.toString(2))
+            },
+            "mismatched request row identity" to {
+                store.harFile(sessionId).writeText(validHarText.replace("row 501:", "row 999:"))
+            },
+            "mismatched request method" to {
+                val wrongMethod = JSONObject(validHarText).apply {
+                    getJSONObject("log").getJSONArray("entries").getJSONObject(0)
+                        .getJSONObject("request").put("method", "DELETE")
+                }
+                store.harFile(sessionId).writeText(wrongMethod.toString(2))
+            },
+        )
+
+        for ((label, corrupt) in corruptHarCases) {
+            // Export path must reject the corrupt companion HAR.
+            store.save(ready)
+            corrupt()
+            val exportError = try {
+                controller.sharePackage(ready)
+                null
+            } catch (exception: SessionExportException) {
+                exception
+            }
+            assertNotNull("Export accepted $label", exportError)
+            assertTrue("Export message for $label did not name network.har: ${exportError?.message}", exportError!!.message!!.contains("network.har"))
+
+            // Startup recovery path must detect the corrupt companion HAR and rebuild a valid pair.
+            val asksBefore = source.asks.size
+            store.save(ready.copy(state = SessionState.FINALIZING))
+            corrupt()
+            newController()
+            controller.recoverInterruptedSessions()
+            val recovered = ended(sessionId)
+            assertEquals("Recovery did not complete for $label", SessionState.READY, recovered.state)
+            assertTrue("Recovery accepted $label without rebuilding", source.asks.size > asksBefore)
+            ZipFile(controller.sharePackage(recovered)).use { zip ->
+                assertEquals(setOf("network.har", "report.json", "screen.mp4"), zip.entries().asSequence().map { it.name }.toSet())
+            }
+        }
+    }
+
+    @Test
+    fun `recovery and export revalidate video readability and reject truncated nonempty MP4`() {
+        val playablePrefix = "PLAYABLE_MP4_HEADER"
+        controller = SessionController(
+            app,
+            callerResolver = MappedCallers(app, CLIENT_UID to CLIENT),
+            videoValidator = { file -> file.isFile && file.readBytes().decodeToString().startsWith(playablePrefix) },
+            reportDelayMs = 0L,
+            reportLogSource = source,
+            store = store,
+            unsavedRetryMs = 40L,
+        )
+        val sessionId = recording()
+        controller.videoFile(sessionId).writeText("$playablePrefix:frame-bytes")
+        controller.requestStop(sessionId, StopReason.USER)
+        controller.onRecordingFinished(sessionId, frames(120), failure = null)
+        val ready = ended(sessionId)
+
+        // 1. Export rejects a truncated nonempty MP4 when the session claims a playable video.
+        controller.videoFile(sessionId).writeText("TRUNCATED_NONEMPTY_MP4")
+        val exportFailure = try {
+            controller.sharePackage(ready)
+            null
+        } catch (exception: SessionExportException) {
+            exception
+        }
+        assertNotNull("Export accepted a truncated nonempty MP4", exportFailure)
+        assertTrue(exportFailure!!.message!!, exportFailure.message!!.contains("screen.mp4"))
+
+        // 2. Startup recovery revalidates screen.mp4 even when videoClosed was already saved as true,
+        //    removing the corrupt MP4 and settling the session as INCOMPLETE instead of READY.
+        store.save(ready.copy(state = SessionState.FINALIZING))
+        controller = SessionController(
+            app,
+            callerResolver = MappedCallers(app, CLIENT_UID to CLIENT),
+            videoValidator = { file -> file.isFile && file.readBytes().decodeToString().startsWith(playablePrefix) },
+            reportDelayMs = 0L,
+            reportLogSource = source,
+            store = store,
+            unsavedRetryMs = 40L,
+        )
+        controller.recoverInterruptedSessions()
+
+        val recovered = ended(sessionId)
+        assertEquals("Recovery marked a truncated nonempty MP4 session as READY", SessionState.INCOMPLETE, recovered.state)
+        assertFalse("Corrupt MP4 was kept on disk after recovery", controller.videoFile(sessionId).exists())
+        assertTrue(recovered.detail.orEmpty().contains("could not be read"))
+        val rebuiltReport = JSONObject(store.reportFile(sessionId).readText())
+        assertEquals(SessionState.INCOMPLETE.name, rebuiltReport.getJSONObject("session").getString("state"))
+        assertTrue(rebuiltReport.getJSONObject("files").isNull("video"))
+    }
 }
 
 /** The session store with a storage that can refuse a write, as a full one does. */
@@ -943,6 +1196,10 @@ private class RefusingStore(root: File) : SessionStore(root) {
     @Volatile
     var refuseAll = false
 
+    /** Optional predicate to refuse specific state transitions deterministically. */
+    @Volatile
+    var predicate: ((SessionRecord) -> Boolean)? = null
+
     private val refused = Collections.synchronizedSet(HashSet<String>())
 
     fun refuse(sessionId: String) {
@@ -952,10 +1209,11 @@ private class RefusingStore(root: File) : SessionStore(root) {
     fun acceptAll() {
         refused.clear()
         refuseAll = false
+        predicate = null
     }
 
     override fun save(record: SessionRecord) {
-        if (refuseAll || record.sessionId in refused) throw IOException(NO_SPACE)
+        if (refuseAll || record.sessionId in refused || predicate?.invoke(record) == true) throw IOException(NO_SPACE)
         super.save(record)
     }
 }

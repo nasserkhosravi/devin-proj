@@ -51,7 +51,14 @@ class SessionReportTest {
         app = ApplicationProvider.getApplicationContext()
         store = SessionStore(app.filesDir.resolve("sessions"))
         source = FakeLogSource()
-        builder = SessionReportBuilder(app, store, { built += it }, { _, error -> failures += error }, source)
+        builder = SessionReportBuilder(
+            app,
+            store,
+            { built += it },
+            { _, error -> failures += error },
+            source,
+            videoValidator = { it.isFile && it.length() > 0L },
+        )
     }
 
     @Test

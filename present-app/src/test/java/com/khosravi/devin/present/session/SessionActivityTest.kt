@@ -2,6 +2,7 @@ package com.khosravi.devin.present.session
 
 import android.app.Application
 import android.content.Intent
+import android.media.MediaFormat
 import android.os.Looper
 import androidx.test.core.app.ApplicationProvider
 import com.khosravi.devin.present.session.SessionContract.EXTRA_SESSION_ID
@@ -33,7 +34,7 @@ import org.robolectric.annotation.Config
  * one.
  */
 @RunWith(RobolectricTestRunner::class)
-@Config(application = ScreenTestApplication::class)
+@Config(application = ScreenTestApplication::class, shadows = [ControllableMediaExtractorShadow::class])
 class SessionActivityTest {
 
     private lateinit var app: Application
@@ -47,6 +48,10 @@ class SessionActivityTest {
         ProviderFixture.register()
         DevinDbFixture.useInMemory(app)
         ProviderFixture.putClient(app, CLIENT)
+        ControllableMediaExtractorShadow.reset()
+        ControllableMediaExtractorShadow.tracks = listOf(
+            MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, 720, 1280),
+        )
         store = SessionStore(app.filesDir.resolve("sessions"))
         controller = SessionController.get(app)
     }

@@ -16,9 +16,12 @@ import org.json.JSONException
 import org.json.JSONObject
 import java.io.BufferedOutputStream
 import java.io.File
+import java.security.MessageDigest
 import java.text.SimpleDateFormat
 import java.util.Locale
 import java.util.TimeZone
+import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 import java.util.concurrent.ScheduledExecutorService
 import java.util.concurrent.TimeUnit
@@ -315,11 +318,15 @@ internal class SessionReportBuilder(
     private val onBuilt: (String) -> Unit,
     private val onFailed: (String, String) -> Unit,
     private val logSource: SessionLogSource = StoreLogSource(context),
+    private val videoValidator: (File) -> Boolean = VideoValidation::hasVideoTrack,
 ) {
 
+    private val sessionLocks = ConcurrentHashMap<String, Any>()
     private val executor: ScheduledExecutorService = Executors.newSingleThreadScheduledExecutor { runnable ->
         Thread(runnable, "DevinSessionReport").apply { isDaemon = true }
     }
+
+    private fun lockFor(sessionId: String): Any = sessionLocks.getOrPut(sessionId) { Any() }
 
     /** Builds the report of [sessionId] after [delayMs], to let late lines arrive, then calls [onBuilt]. */
     fun buildLater(sessionId: String, delayMs: Long) {
@@ -330,16 +337,20 @@ internal class SessionReportBuilder(
     fun buildNow(sessionId: String) = buildLater(sessionId, 0)
 
     private fun buildInBackground(sessionId: String) {
-        try {
+        val built = try {
             val record = store.load(sessionId) ?: return
             // A report is made only once the video is closed: it says how the session ended.
             if (record.state == SessionState.CANCELLED || !record.isVideoClosed) return
             build(record)
-            onBuilt(sessionId)
+            true
         } catch (exception: Exception) {
             // Nothing of a failed build is published. The session keeps its video, and its record says why it has no report.
             Log.e(TAG, "The report of session $sessionId could not be built", exception)
             onFailed(sessionId, exception.message ?: exception.javaClass.simpleName)
+            false
+        }
+        if (built) {
+            onBuilt(sessionId)
         }
     }
 
@@ -383,14 +394,14 @@ internal class SessionReportBuilder(
      * is written into it, and Devin's own record becomes the same when the report is in. Call
      * off the main thread.
      */
-    @Synchronized
-    fun build(record: SessionRecord): JSONObject {
+    fun build(record: SessionRecord): JSONObject = synchronized(lockFor(record.sessionId)) {
         val ended = record.asEnded()
         val selection = select(ended)
-        val report = buildReport(selection).toString(2)
         val har = buildHar(selection).toString(2)
+        val harSha256 = sha256Hex(har.toByteArray(Charsets.UTF_8))
+        val report = buildReport(selection, harSha256).toString(2)
         publish(record.sessionId, report, har, selection.attempts.size)
-        return JSONObject(report)
+        JSONObject(report)
     }
 
     /**
@@ -400,53 +411,84 @@ internal class SessionReportBuilder(
      * The files are checked before they are packed, so that a tester never shares a session whose
      * report, HAR or video is missing or cannot be read. A report that is missing, or that is
      * not a report of this session, is written again first; one that only says of the session a
-     * state other than the one it ended in, as a report written by an earlier Devin version while
-     * the session was still being finished, is brought in line with Devin's record by
-     * [alignReportWith]. A session that ended incomplete is shared as such: its report says so.
+     * legacy finalizing state while companion files are valid is brought in line with Devin's
+     * record by [alignReportWith]. Durable session state and report state must agree before a
+     * package leaves Devin.
      *
      * Call off the main thread.
      *
-     * @throws SessionExportException when the session cannot be shared; the message says which file is missing
+     * @throws SessionExportException when the session cannot be shared; the message says which file is missing or invalid
      */
     fun export(sessionId: String): File {
-        val stored = store.load(sessionId) ?: throw SessionExportException("The session is no longer stored.")
-        if (stored.state.isActive || stored.state == SessionState.CANCELLED) throw SessionExportException("The session has not ended.")
+        var stored = store.load(sessionId) ?: throw SessionExportException("The session is no longer stored.")
+        if (stored.state == SessionState.CANCELLED) throw SessionExportException("The session has not ended.")
         if (!stored.isVideoClosed) throw SessionExportException("The video of the session was not closed.")
-        if (!describes(store.reportFile(sessionId), stored) && !alignReportWith(stored)) {
-            try {
-                // Devin's record is brought in line with the new report before the ZIP is made from it.
-                synchronized(this) { build(stored) }
-            } catch (exception: Exception) {
-                Log.e(TAG, "The report of session $sessionId could not be written again for sharing", exception)
-                throw SessionExportException("$REPORT_FILE is missing or does not describe this session, and could not be written again: ${exception.message}")
+        if (stored.waitsOnlyForReport) {
+            if (hasValidArtifacts(stored, expectedState = stored.asEnded().state) || alignReportWith(stored)) {
+                onBuilt(sessionId)
+            } else if (stored.state.isOver) {
+                try {
+                    build(stored)
+                } catch (exception: Exception) {
+                    Log.e(TAG, "The report of session $sessionId could not be written again for sharing", exception)
+                    throw SessionExportException("$REPORT_FILE is missing or does not describe this session, and could not be written again: ${exception.message}")
+                }
+                onBuilt(sessionId)
+            } else {
+                throw SessionExportException("The session has not ended.")
             }
-            onBuilt(sessionId)
+            stored = store.load(sessionId) ?: throw SessionExportException("The session is no longer stored.")
         }
-        val current = store.load(sessionId) ?: stored
-        checkFilesOf(current)
-        return zip(current)
+        if (stored.state.isActive) throw SessionExportException("The session has not ended.")
+        if (stored.reportFailure != null) {
+            throw SessionExportException("The session state could not be saved with its report: ${stored.reportFailure}")
+        }
+        val expectedState = expectedExportStateOf(stored)
+        val initialCheck = validateArtifacts(stored, expectedState = expectedState)
+        if (initialCheck is ArtifactValidation.Invalid) {
+            if (!alignReportWith(stored) && initialCheck.rebuildableReportOnly) {
+                try {
+                    build(stored)
+                } catch (exception: Exception) {
+                    Log.e(TAG, "The report of session $sessionId could not be written again for sharing", exception)
+                    throw SessionExportException("$REPORT_FILE is missing or does not describe this session, and could not be written again: ${exception.message}")
+                }
+                onBuilt(sessionId)
+                stored = store.load(sessionId) ?: stored
+            }
+        }
+        checkFilesOf(stored)
+        return zip(stored)
     }
 
+    private fun expectedExportStateOf(record: SessionRecord): SessionState =
+        if (record.state == SessionState.INCOMPLETE) SessionState.INCOMPLETE else record.asEnded().state
+
     /**
-     * Brings the report that is on disk in line with [record], without reading the client's log
-     * again: the report's `session` member is replaced by the record as it ends. A report written
-     * by an earlier Devin version, while its session was still being finished, is made to agree
-     * with Devin's record this way, whatever has become of the log rows since.
+     * Brings a legacy `FINALIZING` report that is on disk in line with [record], without reading
+     * the client's log again, provided its companion HAR and video files already match [record].
      *
      * Returns whether the report was rewritten. A report that already describes the session, that
-     * is missing or cannot be read, or that is not a report of this session, is left as it is.
+     * is missing or cannot be read, whose companions are invalid, or that belongs to another
+     * session, is left as it is.
      */
-    @Synchronized
-    fun alignReportWith(record: SessionRecord): Boolean {
+    fun alignReportWith(record: SessionRecord): Boolean = synchronized(lockFor(record.sessionId)) {
         val file = store.reportFile(record.sessionId)
         val report = file.takeIf { it.isFile }?.let(::readReport) ?: return false
         val session = report.optJSONObject("session") ?: return false
         if (session.optString("session_id") != record.sessionId) return false
-        val ended = record.asEnded()
-        if (session.optString("state") == ended.state.name) return false
-        report.put("session", ended.toJson())
-        writeAtomically(file, report.toString(2))
-        return true
+        val target = if (record.state == SessionState.INCOMPLETE && record.reportFailure == null) record else record.asEnded()
+        val currentReportState = session.optString("state")
+        if (currentReportState == target.state.name) return false
+        if (currentReportState != SessionState.FINALIZING.name) return false
+        val aligned = JSONObject(report.toString()).apply {
+            put("session", target.toJson())
+        }
+        if (validateParsedArtifacts(aligned, record, expectedState = target.state) !is ArtifactValidation.Valid) {
+            return false
+        }
+        writeAtomically(file, aligned.toString(2))
+        true
     }
 
     /**
@@ -456,20 +498,24 @@ internal class SessionReportBuilder(
      * only, so it is quick enough for Devin's screens.
      */
     fun hasFilesOf(record: SessionRecord): Boolean {
-        if (record.state.isActive || record.state == SessionState.CANCELLED || !record.isVideoClosed) return false
+        if (record.state.isActive || record.state == SessionState.CANCELLED || !record.isVideoClosed || record.reportFailure != null) {
+            return false
+        }
         val sessionId = record.sessionId
         val video = store.videoFile(sessionId)
         return store.reportFile(sessionId).isFile && store.harFile(sessionId).isFile &&
             (!record.hasVideo || video.isFile && video.length() > 0L)
     }
 
-    @Synchronized
-    private fun zip(record: SessionRecord): File {
+    private fun zip(record: SessionRecord): File = synchronized(lockFor(record.sessionId)) {
         val zipFile = context.tmpFileForCache(zipFileName(record.sessionId))
+        val parent = folderOf(zipFile)
+        val tempZip = File(parent, "${zipFile.name}.${UUID.randomUUID()}.tmp")
         try {
+            if (zipFile.isDirectory) throw IllegalStateException("Target path ${zipFile.path} is a directory")
             // Only these three files leave Devin: nothing else of the session's folder is shared.
             val wanted = if (record.hasVideo) ZIP_CONTENT + VIDEO_FILE else ZIP_CONTENT
-            ZipOutputStream(BufferedOutputStream(zipFile.outputStream())).use { zip ->
+            ZipOutputStream(BufferedOutputStream(tempZip.outputStream())).use { zip ->
                 store.sessionDir(record.sessionId).listFiles().orEmpty()
                     .filter { it.isFile && it.name in wanted }
                     .sortedBy { it.name }
@@ -479,39 +525,32 @@ internal class SessionReportBuilder(
                         zip.closeEntry()
                     }
             }
+            if (!tempZip.renameTo(zipFile)) {
+                tempZip.copyTo(zipFile, overwrite = true)
+                tempZip.delete()
+            }
         } catch (exception: Exception) {
             // A ZIP that could not be written whole, as on a storage that ran full, is removed: a
             // tester must not be handed one that ends in the middle of a file.
+            tempZip.delete()
             zipFile.delete()
             throw SessionExportException("The ZIP of the session could not be written: ${exception.message}")
         }
-        return zipFile
+        zipFile
     }
 
     /**
-     * Whether the files a tester would share are all there and can be read: the report, which
-     * must describe the session as Devin's record does; the HAR; and the video, when the session
-     * has one. The report's own list of the session's files must say the same.
+     * Validates the complete shareable artifact set (`report.json`, `network.har`, and
+     * `screen.mp4` when expected) against [record]'s durable state.
      */
     private fun checkFilesOf(record: SessionRecord) {
-        val sessionId = record.sessionId
-        val reportFile = store.reportFile(sessionId)
-        val report = reportFile.takeIf { it.isFile }?.let(::readReport) ?: throw SessionExportException("$REPORT_FILE is missing or cannot be read.")
-        if (!describes(report, record)) throw SessionExportException("$REPORT_FILE does not describe this session.")
-        val harFile = store.harFile(sessionId)
-        val harReadable = harFile.takeIf { it.isFile }?.let { file ->
-            try {
-                JSONObject(file.readText()).optJSONObject("log")?.optJSONArray("entries") != null
-            } catch (exception: Exception) {
-                false
-            }
-        } == true
-        if (!harReadable) throw SessionExportException("$HAR_FILE is missing or cannot be read.")
-        val videoFile = store.videoFile(sessionId)
-        val videoPresent = videoFile.takeIf { it.isFile }?.length()?.let { it > 0L } == true
-        if (record.hasVideo && !videoPresent) throw SessionExportException("$VIDEO_FILE is missing.")
-        val listsVideo = report.optJSONObject("files")?.opt("video") == VIDEO_FILE
-        if (listsVideo != record.hasVideo) throw SessionExportException("$REPORT_FILE lists other files than the session has.")
+        if (record.reportFailure != null) {
+            throw SessionExportException("The session state could not be saved with its report: ${record.reportFailure}")
+        }
+        when (val validation = validateArtifacts(record, expectedState = expectedExportStateOf(record))) {
+            ArtifactValidation.Valid -> Unit
+            is ArtifactValidation.Invalid -> throw SessionExportException(validation.message)
+        }
     }
 
     private fun readReport(file: File): JSONObject? = try {
@@ -522,17 +561,169 @@ internal class SessionReportBuilder(
     }
 
     /**
-     * Whether the report in [file] describes [record]: it names the session, and says of it the
-     * state in which it ends. A report that is missing or cannot be read describes nothing.
+     * Unified artifact-set check used by both startup recovery/completion and export. Validates
+     * `report.json`, companion `network.har` identity and request inventory, and `screen.mp4`
+     * readability when video is expected.
      */
-    fun describes(file: File, record: SessionRecord): Boolean {
-        val session = file.takeIf { it.isFile }?.let(::readReport)?.optJSONObject("session") ?: return false
-        return session.optString("session_id") == record.sessionId && session.optString("state") == record.asEnded().state.name
+    fun hasValidArtifacts(record: SessionRecord, expectedState: SessionState = record.asEnded().state): Boolean =
+        validateArtifacts(record, expectedState) is ArtifactValidation.Valid
+
+    private sealed interface ArtifactValidation {
+        object Valid : ArtifactValidation
+        class Invalid(val message: String, val rebuildableReportOnly: Boolean = false) : ArtifactValidation
     }
 
-    private fun describes(report: JSONObject, record: SessionRecord): Boolean {
-        val session = report.optJSONObject("session") ?: return false
-        return session.optString("session_id") == record.sessionId && session.optString("state") == record.asEnded().state.name
+    private fun validateArtifacts(record: SessionRecord, expectedState: SessionState): ArtifactValidation {
+        val reportFile = store.reportFile(record.sessionId)
+        val report = reportFile.takeIf { it.isFile }?.let(::readReport)
+            ?: return ArtifactValidation.Invalid("$REPORT_FILE is missing or cannot be read.", rebuildableReportOnly = true)
+        return validateParsedArtifacts(report, record, expectedState)
+    }
+
+    private fun validateParsedArtifacts(report: JSONObject, record: SessionRecord, expectedState: SessionState): ArtifactValidation {
+        val sessionId = record.sessionId
+        if (SessionReportSummary.parse(report) == null) {
+            return ArtifactValidation.Invalid("$REPORT_FILE is incomplete or cannot be read.", rebuildableReportOnly = true)
+        }
+        val session = report.optJSONObject("session")
+            ?: return ArtifactValidation.Invalid("$REPORT_FILE does not describe this session.", rebuildableReportOnly = true)
+        if (session.optString("session_id") != sessionId) {
+            return ArtifactValidation.Invalid("$REPORT_FILE does not describe this session.", rebuildableReportOnly = true)
+        }
+        val reportClient = session.optString("client_package")
+        val clientBlockPkg = report.optJSONObject("client")?.optString("package").orEmpty()
+        if (record.clientPackage.isNotEmpty() &&
+            ((reportClient.isNotEmpty() && reportClient != record.clientPackage) ||
+                (clientBlockPkg.isNotEmpty() && clientBlockPkg != record.clientPackage))
+        ) {
+            return ArtifactValidation.Invalid("$REPORT_FILE names another client package.", rebuildableReportOnly = true)
+        }
+        if (session.optString("state") != expectedState.name) {
+            return ArtifactValidation.Invalid("$REPORT_FILE does not match the saved session state.")
+        }
+
+        val expectedHasVideo = (expectedState == SessionState.READY || expectedState == SessionState.INCOMPLETE) &&
+            record.frameCount > 0 && record.videoSizeBytes > 0L
+        val files = report.optJSONObject("files")
+            ?: return ArtifactValidation.Invalid("$REPORT_FILE lists other files than the session has.")
+        val listsVideo = files.opt("video") == VIDEO_FILE
+        if (listsVideo != expectedHasVideo) {
+            return ArtifactValidation.Invalid("$REPORT_FILE lists other files than the session has.")
+        }
+        if (files.optString("har") != HAR_FILE || files.optString("report") != REPORT_FILE) {
+            return ArtifactValidation.Invalid("$REPORT_FILE lists invalid companion files.")
+        }
+
+        val reportEvents = report.optJSONArray("events")
+            ?: return ArtifactValidation.Invalid("$REPORT_FILE is missing events.")
+        val reportRequests = report.optJSONArray("requests")
+            ?: return ArtifactValidation.Invalid("$REPORT_FILE is missing requests.")
+        val counts = report.optJSONObject("counts")
+            ?: return ArtifactValidation.Invalid("$REPORT_FILE is missing counts.")
+        if (counts.optInt("events_in_window", -1) != reportEvents.length() ||
+            counts.optInt("requests_included", -1) != reportRequests.length()
+        ) {
+            return ArtifactValidation.Invalid("$REPORT_FILE has inconsistent counts.")
+        }
+
+        val harCheck = validateCompanionHar(record, report, files, reportRequests)
+        if (harCheck !is ArtifactValidation.Valid) return harCheck
+
+        if (expectedHasVideo) {
+            val videoFile = store.videoFile(sessionId)
+            val videoPresent = videoFile.isFile && videoFile.length() > 0L
+            if (!videoPresent) return ArtifactValidation.Invalid("$VIDEO_FILE is missing.")
+            val videoReadable = runCatching { videoValidator(videoFile) }.getOrDefault(false)
+            if (!videoReadable) return ArtifactValidation.Invalid("$VIDEO_FILE cannot be read.")
+        }
+        return ArtifactValidation.Valid
+    }
+
+    private fun validateCompanionHar(
+        record: SessionRecord,
+        report: JSONObject,
+        files: JSONObject,
+        reportRequests: JSONArray,
+    ): ArtifactValidation {
+        val sessionId = record.sessionId
+        val harFile = store.harFile(sessionId)
+        if (!harFile.isFile) return ArtifactValidation.Invalid("$HAR_FILE is missing or cannot be read.")
+        val harBytes = try {
+            harFile.readBytes()
+        } catch (exception: Exception) {
+            return ArtifactValidation.Invalid("$HAR_FILE is missing or cannot be read.")
+        }
+        val har = try {
+            JSONObject(harBytes.toString(Charsets.UTF_8))
+        } catch (exception: Exception) {
+            return ArtifactValidation.Invalid("$HAR_FILE is missing or cannot be read.")
+        }
+        val log = har.optJSONObject("log") ?: return ArtifactValidation.Invalid("$HAR_FILE is missing or cannot be read.")
+        val entries = log.optJSONArray("entries") ?: return ArtifactValidation.Invalid("$HAR_FILE is missing or cannot be read.")
+
+        val formatVersion = report.optInt("format_version", 0)
+        val expectedPageId = "session_$sessionId"
+        val pages = log.optJSONArray("pages")
+        if (pages != null && pages.length() > 0) {
+            val page = pages.optJSONObject(0) ?: return ArtifactValidation.Invalid("$HAR_FILE has an invalid page entry.")
+            if (page.optString("id") != expectedPageId) {
+                return ArtifactValidation.Invalid("$HAR_FILE does not belong to this session.")
+            }
+            val title = page.optString("title")
+            if (title.startsWith("QA session of ") && record.clientPackage.isNotEmpty() &&
+                title.removePrefix("QA session of ") != record.clientPackage
+            ) {
+                return ArtifactValidation.Invalid("$HAR_FILE names another client package.")
+            }
+        } else if (formatVersion >= 3) {
+            // Format v3 always writes the session page, keeping valid 0-entry empty traffic distinguishable from truncation or swaps.
+            return ArtifactValidation.Invalid("$HAR_FILE is missing session page metadata.")
+        }
+
+        if (entries.length() != reportRequests.length()) {
+            return ArtifactValidation.Invalid("$HAR_FILE request count (${entries.length()}) does not match $REPORT_FILE (${reportRequests.length()}).")
+        }
+
+        for (index in 0 until reportRequests.length()) {
+            val req = reportRequests.optJSONObject(index)
+                ?: return ArtifactValidation.Invalid("$REPORT_FILE has an invalid request at index $index.")
+            val entry = entries.optJSONObject(index)
+                ?: return ArtifactValidation.Invalid("$HAR_FILE has an invalid entry at index $index.")
+            val harReq = entry.optJSONObject("request")
+                ?: return ArtifactValidation.Invalid("$HAR_FILE entry $index is missing request details.")
+            val harResp = entry.optJSONObject("response")
+                ?: return ArtifactValidation.Invalid("$HAR_FILE entry $index is missing response details.")
+
+            val pageref = entry.optString("pageref")
+            if ((formatVersion >= 3 || pageref.isNotEmpty()) && pageref != expectedPageId) {
+                return ArtifactValidation.Invalid("$HAR_FILE entry $index belongs to another session.")
+            }
+            val comment = entry.optString("comment")
+            if (formatVersion >= 3 || comment.startsWith("Devin session ")) {
+                val match = HAR_COMMENT_REGEX.find(comment)
+                    ?: return ArtifactValidation.Invalid("$HAR_FILE entry $index is missing request identity metadata.")
+                val entrySessionId = match.groupValues[1]
+                val entryRowId = match.groupValues[2].toLongOrNull()
+                val entryState = match.groupValues[3]
+                if (entrySessionId != sessionId || entryRowId != req.optLong("row_id", Long.MIN_VALUE) || entryState != req.optString("state")) {
+                    return ArtifactValidation.Invalid("$HAR_FILE entry $index does not match request row ${req.optLong("row_id")} in $REPORT_FILE.")
+                }
+            }
+            if (req.optString("method") != harReq.optString("method")) {
+                return ArtifactValidation.Invalid("$HAR_FILE entry $index method does not match $REPORT_FILE.")
+            }
+            if (req.has("status") && !req.isNull("status") && req.optString("response_in_har") != "none") {
+                if (harResp.optInt("status", -1) != req.optInt("status", -2)) {
+                    return ArtifactValidation.Invalid("$HAR_FILE entry $index status does not match $REPORT_FILE.")
+                }
+            }
+        }
+
+        val declaredHarSha256 = files.optString("har_sha256").trim()
+        if (declaredHarSha256.isNotEmpty() && !sha256Hex(harBytes).equals(declaredHarSha256, ignoreCase = true)) {
+            return ArtifactValidation.Invalid("$HAR_FILE does not match $REPORT_FILE digest.")
+        }
+        return ArtifactValidation.Valid
     }
 
     /** Removes the shared copy of a session's report from the cache folder. */
@@ -713,7 +904,7 @@ internal class SessionReportBuilder(
 
     // --- report.json ---
 
-    private fun buildReport(selection: ReportSelection): JSONObject {
+    private fun buildReport(selection: ReportSelection, harSha256: String): JSONObject {
         val record = selection.record
         val window = selection.window
         val counts = selection.counts
@@ -780,6 +971,7 @@ internal class SessionReportBuilder(
             put("files", JSONObject().apply {
                 put("video", if (record.videoSizeBytes > 0) VIDEO_FILE else JSONObject.NULL)
                 put("har", HAR_FILE)
+                put("har_sha256", harSha256)
                 put("report", REPORT_FILE)
             })
             put("time", JSONObject().apply {
@@ -968,7 +1160,7 @@ internal class SessionReportBuilder(
         val harEntry = withoutNulls(entry, member = null) as JSONObject
         val response = harEntry.optJSONObject("response")
         val content = response?.optJSONObject("content")
-        if (content != null && content.optLong("size", -1L) == 0L && response != null) {
+        if (content != null && content.optLong("size", -1L) == 0L) {
             // HAR gives the length of the body, which the writer leaves at zero: the text that is
             // written here, or what the app received when there is no text.
             val written = (content.opt("text") as? String)?.toByteArray(Charsets.UTF_8)?.size?.toLong()?.takeIf { it > 0 }
@@ -1105,10 +1297,17 @@ internal class SessionReportBuilder(
         val reportFile = store.reportFile(sessionId)
         val harFile = store.harFile(sessionId)
         val folder = folderOf(reportFile)
+        val hadExistingReport = reportFile.exists()
         val temporaryReport = File(folder, reportFile.name + ".tmp")
         val temporaryHar = File(folder, harFile.name + ".tmp")
-        temporaryHar.writeText(harText)
-        temporaryReport.writeText(reportText)
+        try {
+            temporaryHar.writeText(harText)
+            temporaryReport.writeText(reportText)
+        } catch (exception: Exception) {
+            temporaryHar.delete()
+            temporaryReport.delete()
+            throw exception
+        }
         if (!temporaryHar.renameTo(harFile)) {
             temporaryHar.delete()
             temporaryReport.delete()
@@ -1116,6 +1315,7 @@ internal class SessionReportBuilder(
         }
         if (!temporaryReport.renameTo(reportFile)) {
             temporaryReport.delete()
+            if (!hadExistingReport) harFile.delete()
             throw IllegalStateException("Cannot write ${reportFile.path}")
         }
     }
@@ -1152,8 +1352,10 @@ internal class SessionReportBuilder(
      * saved; it is made here as well, so that a folder that went missing costs one failed report
      * rather than every later one.
      */
-    private fun folderOf(file: File): File = file.parentFile.also { folder ->
+    private fun folderOf(file: File): File {
+        val folder = file.parentFile ?: throw IllegalStateException("File ${file.path} has no parent folder")
         if (!folder.exists() && !folder.mkdirs()) throw IllegalStateException("Cannot create session folder ${folder.path}")
+        return folder
     }
 
     /** The log store could not be read. The report is not built, rather than built as if nothing happened. */
@@ -1187,6 +1389,10 @@ internal class SessionReportBuilder(
         private const val HAR_FILE = "network.har"
         private const val REPORT_FILE = "report.json"
         private val ZIP_CONTENT = setOf(HAR_FILE, REPORT_FILE)
+        private val HAR_COMMENT_REGEX = Regex("^Devin session ([^,]+), row (-?\\d+):\\s*([A-Za-z0-9_]+)")
+
+        private fun sha256Hex(bytes: ByteArray): String =
+            MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it) }
 
         /** The timings of a HAR entry. One that does not apply to the request is -1, not absent. */
         private val TIMINGS_WITHOUT_A_VALUE = setOf("blocked", "dns", "connect", "ssl", "send", "wait", "receive")
