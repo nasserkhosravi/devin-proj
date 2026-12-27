@@ -14,20 +14,32 @@ import com.khosravi.devin.present.R
  */
 class SessionStartActivity : SessionConsentActivity() {
 
-    override fun takeSession(intent: Intent?): SessionRecord? {
+    override fun takeSession(intent: Intent?): SessionRecord? = null
+
+    override fun takeSessionAsync(intent: Intent?, onResolved: (SessionRecord?) -> Unit): Boolean {
         val clientPackage = appPref.sessionTestClientId
             ?: run {
                 Toast.makeText(this, R.string.session_pick_test_app_first, Toast.LENGTH_LONG).show()
-                return null
+                return false
             }
-        val created = controller.startFromDevin(clientPackage)
-            ?: run {
-                // Another session is active: Devin allows one at a time. Or the app is no client.
-                Toast.makeText(this, R.string.session_already_active, Toast.LENGTH_LONG).show()
-                return null
+        appLabel = clientLabel(clientPackage)
+        controller.startAndTakeFromDevinAsync(clientPackage) { outcome ->
+            when (outcome) {
+                is SessionController.StartConsentResult.Taken -> onResolved(outcome.record)
+                SessionController.StartConsentResult.AlreadyActiveOrNotClient -> {
+                    if (!isFinishing && !isDestroyed) {
+                        Toast.makeText(this, R.string.session_already_active, Toast.LENGTH_LONG).show()
+                    }
+                    onResolved(null)
+                }
+                SessionController.StartConsentResult.Unavailable -> {
+                    if (!isFinishing && !isDestroyed) {
+                        Toast.makeText(this, R.string.session_request_unavailable, Toast.LENGTH_LONG).show()
+                    }
+                    onResolved(null)
+                }
             }
-        val taken = controller.takeForConsent(requestId = null, sessionId = created.sessionId)
-        if (taken == null) Toast.makeText(this, R.string.session_request_unavailable, Toast.LENGTH_LONG).show()
-        return taken
+        }
+        return true
     }
 }

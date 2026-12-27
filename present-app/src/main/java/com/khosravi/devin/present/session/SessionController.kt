@@ -30,6 +30,7 @@ import java.util.concurrent.Executors
 import java.util.concurrent.FutureTask
 import java.util.concurrent.ScheduledExecutorService
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.TimeoutException
 
 /** A session request as a client app sent it. Nothing in it is trusted as identity. */
 internal data class SessionRequest(
@@ -165,6 +166,8 @@ class SessionController internal constructor(
     private val store: SessionStore = SessionStore(app.filesDir.resolve(SESSIONS_DIR)),
     /** The apps allowed to ask for a session. Devin's own reads its client list; a test decides without a store. */
     private val registeredClients: () -> Set<String> = { ClientContentProvider.getClientList(app).mapTo(HashSet()) { it.packageId } },
+    /** Bounded fallback timeout when a caller invokes [startFromDevin] on the main thread. */
+    private val clientReadTimeoutMs: Long = MAIN_THREAD_CLIENT_READ_TIMEOUT_MS,
 ) {
 
     private val appPref = AppPref(app)
@@ -343,12 +346,20 @@ class SessionController internal constructor(
      * the thread that asks. So the short read of the client list is made on another thread, and
      * the main thread waits only for it.
      */
-    private fun registeredClientsOffTheMainThread(): Set<String> {
+    private fun registeredClientsOffTheMainThread(): Set<String>? {
         if (Looper.myLooper() != Looper.getMainLooper()) return registeredClients()
         val read = FutureTask<Set<String>> { registeredClients() }
-        try {
+        return try {
             storeReader.execute(read)
-            return read.get()
+            read.get(clientReadTimeoutMs, TimeUnit.MILLISECONDS)
+        } catch (exception: TimeoutException) {
+            read.cancel(true)
+            Log.w(TAG, "Reading the client list timed out after $clientReadTimeoutMs ms on the main thread", exception)
+            null
+        } catch (exception: InterruptedException) {
+            read.cancel(true)
+            Thread.currentThread().interrupt()
+            null
         } catch (exception: ExecutionException) {
             // The read failed as it would have on the calling thread.
             throw exception.cause ?: exception
@@ -356,6 +367,34 @@ class SessionController internal constructor(
     }
 
     // --- Starts from Devin itself: its notification and its screen. ---
+
+    internal sealed interface StartConsentResult {
+        class Taken(val record: SessionRecord) : StartConsentResult
+        object AlreadyActiveOrNotClient : StartConsentResult
+        object Unavailable : StartConsentResult
+    }
+
+    /**
+     * Starts and claims a session from Devin's start screen off the main thread, posting the
+     * outcome back to the main looper so UI startup never blocks on provider or storage I/O.
+     */
+    internal fun startAndTakeFromDevinAsync(clientPackage: String, onResult: (StartConsentResult) -> Unit) {
+        storeReader.execute {
+            val outcome = try {
+                val created = startFromDevin(clientPackage)
+                if (created == null) {
+                    StartConsentResult.AlreadyActiveOrNotClient
+                } else {
+                    val taken = takeForConsent(requestId = null, sessionId = created.sessionId)
+                    if (taken != null) StartConsentResult.Taken(taken) else StartConsentResult.Unavailable
+                }
+            } catch (exception: Exception) {
+                Log.e(TAG, "A session for $clientPackage could not be started asynchronously", exception)
+                StartConsentResult.Unavailable
+            }
+            mainHandler.post { onResult(outcome) }
+        }
+    }
 
     /**
      * Starts a session from Devin itself for [clientPackage], the app the tester picked in
@@ -367,14 +406,14 @@ class SessionController internal constructor(
      * run of the app it is stays unknown, and a build that declares no label has an unknown one.
      */
     fun startFromDevin(clientPackage: String): SessionRecord? {
-        // The client list is read before the controller's lock is taken. Devin's screens call this
-        // on the main thread, and the lock is what a stop, a screen or a report waits for: it is
-        // not held while the list is being read.
-        if (clientPackage !in registeredClientsOffTheMainThread()) return null
+        // Both the client list and package metadata are read before the controller's lock is taken.
+        val clients = registeredClientsOffTheMainThread() ?: return null
+        if (clientPackage !in clients) return null
+        val installed = installedVersionOf(clientPackage)
+        val buildLabel = installedBuildLabelOf(clientPackage)
         return synchronized(lock) {
             expireStaleSessions()
             if (activeSession() != null) return null
-            val installed = installedVersionOf(clientPackage)
             val record = SessionRecord(
                 sessionId = UUID.randomUUID().toString(),
                 source = SessionSource.NOTIFICATION,
@@ -383,7 +422,7 @@ class SessionController internal constructor(
                 requestedAtElapsedMs = SystemClock.elapsedRealtime(),
                 hostVersionName = installed?.versionName?.takeIf { it.isNotEmpty() },
                 hostVersionCode = installed?.let { versionCodeOf(it) },
-                hostBuildLabel = installedBuildLabelOf(clientPackage),
+                hostBuildLabel = buildLabel,
             )
             try {
                 store.save(record)
@@ -1125,6 +1164,9 @@ class SessionController internal constructor(
 
         /** How long to wait before saving again a stop or an end of a video that the store could not take. */
         private const val UNSAVED_RETRY_MS = 5_000L
+
+        /** Upper bound for main-thread client-list lookup fallback; UI entry points use [startAndTakeFromDevinAsync]. */
+        private const val MAIN_THREAD_CLIENT_READ_TIMEOUT_MS = 1_500L
 
         @Volatile
         private var instance: SessionController? = null

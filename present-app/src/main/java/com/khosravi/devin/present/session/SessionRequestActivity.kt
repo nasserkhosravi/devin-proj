@@ -56,8 +56,9 @@ abstract class SessionConsentActivity : BaseActivity() {
     protected val controller by lazy { SessionController.get(application as android.app.Application) }
 
     private var record by mutableStateOf<SessionRecord?>(null)
-    private var appLabel by mutableStateOf("")
+    protected var appLabel by mutableStateOf("")
     private var notificationsEnabled by mutableStateOf(true)
+    private var loadingSession by mutableStateOf(false)
 
     // Leaving the screen before Android's prompt opens gives the session back. While the prompt
     // is open, back does nothing here: the prompt is Android's, and its answer ends this screen.
@@ -90,6 +91,12 @@ abstract class SessionConsentActivity : BaseActivity() {
      */
     protected abstract fun takeSession(intent: Intent?): SessionRecord?
 
+    /**
+     * Optional non-blocking session acquisition for screens that would otherwise query providers
+     * or storage on the main thread. Returns `true` when acquisition was scheduled asynchronously.
+     */
+    protected open fun takeSessionAsync(intent: Intent?, onResolved: (SessionRecord?) -> Unit): Boolean = false
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         val restoredId = savedInstanceState?.getString(STATE_SESSION_ID)
@@ -101,6 +108,9 @@ abstract class SessionConsentActivity : BaseActivity() {
             }
             record = current
             waitingForConsent = savedInstanceState.getBoolean(STATE_WAITING_FOR_CONSENT)
+            appLabel = clientLabel(current.clientPackage)
+        } else if (takeSessionAsync(intent, ::onAsyncSessionTaken)) {
+            loadingSession = true
         } else {
             val taken = takeSession(intent)
             if (taken == null) {
@@ -108,12 +118,12 @@ abstract class SessionConsentActivity : BaseActivity() {
                 return
             }
             record = taken
+            appLabel = clientLabel(taken.clientPackage)
             if (taken.source == SessionSource.SHAKE) {
                 // Record immediately: Android's prompt opens with no screen of Devin in between.
                 askForConsent()
             }
         }
-        appLabel = clientLabel(record?.clientPackage.orEmpty())
         refreshNotificationState()
         onBackPressedDispatcher.addCallback(this, leaveScreenCallback)
         setContent {
@@ -122,11 +132,29 @@ abstract class SessionConsentActivity : BaseActivity() {
                     appLabel = appLabel,
                     notificationsEnabled = notificationsEnabled,
                     waitingForConsent = waitingForConsent,
+                    startEnabled = !loadingSession && record != null,
                     onEnableNotifications = ::requestNotifications,
                     onStartClick = ::askForConsent,
                     onCancelClick = ::cancel,
                 )
             }
+        }
+    }
+
+    private fun onAsyncSessionTaken(taken: SessionRecord?) {
+        loadingSession = false
+        if (isFinishing || isDestroyed) {
+            if (taken != null) controller.requestStop(taken.sessionId, StopReason.USER)
+            return
+        }
+        if (taken == null) {
+            finish()
+            return
+        }
+        record = taken
+        appLabel = clientLabel(taken.clientPackage)
+        if (taken.source == SessionSource.SHAKE) {
+            askForConsent()
         }
     }
 
@@ -192,6 +220,7 @@ abstract class SessionConsentActivity : BaseActivity() {
 
     /** The tester leaves before Android's prompt: the request is given back unused. */
     private fun cancel() {
+        loadingSession = false
         record?.let { controller.requestStop(it.sessionId, StopReason.USER) }
         record = null
         finish()
@@ -233,7 +262,7 @@ abstract class SessionConsentActivity : BaseActivity() {
         }
     }
 
-    private fun clientLabel(packageName: String): String = try {
+    protected fun clientLabel(packageName: String): String = try {
         val info = packageManager.getApplicationInfo(packageName, 0)
         packageManager.getApplicationLabel(info).toString()
     } catch (exception: PackageManager.NameNotFoundException) {
@@ -271,6 +300,7 @@ private fun SessionConsentScreen(
     appLabel: String,
     notificationsEnabled: Boolean,
     waitingForConsent: Boolean,
+    startEnabled: Boolean,
     onEnableNotifications: () -> Unit,
     onStartClick: () -> Unit,
     onCancelClick: () -> Unit,
@@ -325,7 +355,7 @@ private fun SessionConsentScreen(
                     }
                 }
                 Spacer(Modifier.height(MaterialTheme.spacing.large))
-                Button(onClick = onStartClick, modifier = Modifier.fillMaxWidth()) {
+                Button(onClick = onStartClick, enabled = startEnabled, modifier = Modifier.fillMaxWidth()) {
                     Text(stringResource(R.string.session_action_start))
                 }
                 TextButton(onClick = onCancelClick, modifier = Modifier.fillMaxWidth()) {

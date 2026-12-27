@@ -85,7 +85,14 @@ class SessionConsentTest {
         ).setup()
 
     private fun openStartScreen(configure: Intent.() -> Unit = {}): ActivityController<SessionStartActivity> =
-        Robolectric.buildActivity(SessionStartActivity::class.java, Intent(app, SessionStartActivity::class.java).apply(configure)).setup()
+        Robolectric.buildActivity(SessionStartActivity::class.java, Intent(app, SessionStartActivity::class.java).apply(configure)).setup().also { screen ->
+            val deadline = System.nanoTime() + 2_000_000_000L
+            while (!screen.get().isFinishing && controller.activeSession()?.consentShownAtUtcMs == null && System.nanoTime() < deadline) {
+                shadowOf(android.os.Looper.getMainLooper()).idle()
+                Thread.sleep(10L)
+            }
+            shadowOf(android.os.Looper.getMainLooper()).idle()
+        }
 
     private fun record(sessionId: String): SessionRecord = controller.session(sessionId)!!
 
@@ -319,5 +326,53 @@ class SessionConsentTest {
         assertEquals(1, controller.sessions().size)
         assertEquals(sessionId, controller.activeSession()!!.sessionId)
         assertFalse(screen.get().isFinishing)
+    }
+
+    @Test
+    fun `Devin's start screen does not block onCreate on the main thread when client lookup is slow and cancels if closed early`() {
+        AppPref(app).sessionTestClientId = CLIENT
+        val lookupStarted = java.util.concurrent.CountDownLatch(1)
+        val releaseLookup = java.util.concurrent.CountDownLatch(1)
+        val blockedMainThread = java.util.concurrent.atomic.AtomicBoolean(false)
+
+        val slowController = SessionController(
+            app,
+            registeredClients = {
+                lookupStarted.countDown()
+                releaseLookup.await(3, java.util.concurrent.TimeUnit.SECONDS)
+                setOf(CLIENT)
+            },
+        )
+        val instanceField = SessionController::class.java.getDeclaredField("instance").apply { isAccessible = true }
+        instanceField.set(null, slowController)
+        controller = slowController
+
+        val watchdog = Thread {
+            try {
+                Thread.sleep(500L)
+                if (releaseLookup.count > 0) {
+                    blockedMainThread.set(true)
+                    releaseLookup.countDown()
+                }
+            } catch (_: InterruptedException) {
+            }
+        }.apply { isDaemon = true; start() }
+
+        val screen = Robolectric.buildActivity(SessionStartActivity::class.java, Intent(app, SessionStartActivity::class.java)).setup()
+        watchdog.interrupt()
+
+        assertFalse("SessionStartActivity.onCreate blocked the main thread waiting for client lookup", blockedMainThread.get())
+        assertTrue("Background client lookup did not start", lookupStarted.await(2, java.util.concurrent.TimeUnit.SECONDS))
+
+        // User backs out while lookup is still in flight: no orphan active session may remain once lookup finishes.
+        screen.get().onBackPressedDispatcher.onBackPressed()
+        assertTrue(screen.get().isFinishing)
+        releaseLookup.countDown()
+        val deadline = System.nanoTime() + 2_000_000_000L
+        while (System.nanoTime() < deadline) {
+            shadowOf(android.os.Looper.getMainLooper()).idle()
+            Thread.sleep(15L)
+        }
+        assertNull("Closing SessionStartActivity during slow startup left an orphan active session", controller.activeSession())
     }
 }

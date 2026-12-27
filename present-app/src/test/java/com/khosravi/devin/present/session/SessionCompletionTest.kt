@@ -1182,6 +1182,96 @@ class SessionCompletionTest {
         assertEquals(SessionState.INCOMPLETE.name, rebuiltReport.getJSONObject("session").getString("state"))
         assertTrue(rebuiltReport.getJSONObject("files").isNull("video"))
     }
+
+    @Test
+    fun `startFromDevin on the main thread times out safely instead of waiting unboundedly on a stalled client store`() {
+        val stalled = CountDownLatch(1)
+        newController(clientList = {
+            stalled.await(4, TimeUnit.SECONDS)
+            setOf(CLIENT)
+        })
+        val startedAtNs = System.nanoTime()
+        val result = try {
+            controller.startFromDevin(CLIENT)
+        } finally {
+            stalled.countDown()
+        }
+        val elapsedMs = (System.nanoTime() - startedAtNs) / 1_000_000L
+
+        assertNull("A stalled client read on the main thread should abort safely", result)
+        assertTrue("startFromDevin blocked the main thread unboundedly (${elapsedMs} ms)", elapsedMs < 2_500L)
+        assertNull(controller.activeSession())
+    }
+
+    @Test
+    fun `slow companion validation concurrent with stop export and timeout never blocks controller lock or deadlocks`() {
+        val validating = CountDownLatch(1)
+        val releaseValidation = CountDownLatch(1)
+        val blockValidation = java.util.concurrent.atomic.AtomicBoolean(false)
+        controller = SessionController(
+            app,
+            callerResolver = MappedCallers(app, CLIENT_UID to CLIENT),
+            videoValidator = {
+                if (blockValidation.get()) {
+                    validating.countDown()
+                    releaseValidation.await(5, TimeUnit.SECONDS)
+                }
+                true
+            },
+            reportDelayMs = 0L,
+            reportLogSource = source,
+            store = store,
+            unsavedRetryMs = 40L,
+        )
+
+        val sessionId = recording()
+        stopByTester(sessionId)
+        val firstReady = ended(sessionId)
+
+        // Put session back into FINALIZING and trigger recovery while companion video validation is held slow.
+        store.save(firstReady.copy(state = SessionState.FINALIZING))
+        blockValidation.set(true)
+        controller.recoverInterruptedSessions()
+        assertTrue("Companion validation did not start", validating.await(5, TimeUnit.SECONDS))
+
+        // While companion validation is blocked on slow storage, controller lock must remain free and concurrent
+        // stop / state queries / export attempts / timeout checks must neither block nor deadlock.
+        val pool = Executors.newFixedThreadPool(3)
+        try {
+            val stateQuery = pool.submit<Long> {
+                val t0 = System.nanoTime()
+                controller.sessions()
+                controller.requestStop(sessionId, StopReason.USER)
+                controller.stateOfRequest(SessionRequestFixture.reference(), CLIENT_UID)
+                (System.nanoTime() - t0) / 1_000_000L
+            }
+            val exportAttempt = pool.submit<Boolean> {
+                try {
+                    controller.sharePackage(firstReady)
+                    true
+                } catch (_: SessionExportException) {
+                    false
+                }
+            }
+
+            val queryMs = stateQuery.get(1, TimeUnit.SECONDS)
+            assertTrue("Controller lock was held during slow companion validation (${queryMs} ms)", queryMs < 800L)
+
+            // Fire timeout check concurrently before releasing slow validation.
+            shadowOf(Looper.getMainLooper()).idleFor(java.time.Duration.ofSeconds(70))
+            releaseValidation.countDown()
+            exportAttempt.get(5, TimeUnit.SECONDS)
+
+            val settled = await { controller.session(sessionId)?.takeIf { it.state == SessionState.READY && it.reportFailure == null } }
+            assertEquals(SessionState.READY, settled.state)
+            ZipFile(controller.sharePackage(settled)).use { zip ->
+                assertEquals(SessionState.READY.name, JSONObject(zip.getInputStream(zip.getEntry("report.json")).readBytes().toString(Charsets.UTF_8)).getJSONObject("session").getString("state"))
+            }
+        } finally {
+            releaseValidation.countDown()
+            pool.shutdownNow()
+        }
+    }
 }
 
 /** The session store with a storage that can refuse a write, as a full one does. */
