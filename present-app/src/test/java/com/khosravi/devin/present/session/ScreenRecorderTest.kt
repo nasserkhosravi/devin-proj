@@ -61,7 +61,7 @@ class ScreenRecorderTest {
         controller = SessionController(
             app,
             callerResolver = MappedCallers(app, CLIENT_UID to CLIENT),
-            videoValidator = { true },
+            videoValidator = { _, _, _ -> true },
             reportDelayMs = 0L,
             reportLogSource = source,
         )

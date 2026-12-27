@@ -26,7 +26,7 @@ import com.khosravi.devin.present.session.SessionContract.EXTRA_SESSION_ID
  *   cannot be reached without opening the group first;
  * - the **View report** notification, once the report of a session is ready.
  */
-class SessionNotifications(private val context: Context) {
+open class SessionNotifications(private val context: Context) {
 
     private val notificationManager = NotificationManagerCompat.from(context)
 
@@ -104,7 +104,7 @@ class SessionNotifications(private val context: Context) {
     fun cancelReport() = notificationManager.cancel(REPORT_NOTIFICATION_ID)
 
     /** "View report": the report of [record] is ready. Tapping it opens the session in Devin. */
-    fun showReport(record: SessionRecord, summary: SessionReportSummary) {
+    open fun showReport(record: SessionRecord, summary: SessionReportSummary) {
         ensureChannel(REPORT_CHANNEL_ID, R.string.session_report_channel, NotificationManager.IMPORTANCE_DEFAULT)
         val open = PendingIntent.getActivity(
             context,
@@ -131,7 +131,7 @@ class SessionNotifications(private val context: Context) {
     }
 
     /** Whether the recording notification can be shown at all, on this device and for Devin. */
-    fun areNotificationsEnabled(): Boolean {
+    open fun areNotificationsEnabled(): Boolean {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
             context.checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
         ) {

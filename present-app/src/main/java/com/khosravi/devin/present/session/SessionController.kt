@@ -155,7 +155,7 @@ class SessionController internal constructor(
     /** Decides which app is calling. Devin's own reads the package manager; a test passes a stand-in. */
     private val callerResolver: SessionCallerResolver = SessionCallerResolver(app),
     /** Says whether a closed video file can be read. Devin's own asks Android; a test decides without a file. */
-    private val videoValidator: (File) -> Boolean = VideoValidation::hasVideoTrack,
+    private val videoValidator: (File, Long, Int) -> Boolean = VideoValidation::hasVideoTrack,
     /** How long a report waits after the capture stopped, for log lines still on their way to Devin. */
     private val reportDelayMs: Long = SessionReportBuilder.BUILD_DELAY_AFTER_STOP_MS,
     /** Where the report reads the rows of the client. Devin reads its log store; a test supplies rows. */
@@ -168,10 +168,14 @@ class SessionController internal constructor(
     private val registeredClients: () -> Set<String> = { ClientContentProvider.getClientList(app).mapTo(HashSet()) { it.packageId } },
     /** Bounded fallback timeout when a caller invokes [startFromDevin] on the main thread. */
     private val clientReadTimeoutMs: Long = MAIN_THREAD_CLIENT_READ_TIMEOUT_MS,
+    /** Test seam for a controllable scheduler; production uses the dedicated daemon executor. */
+    private val fileExecutorOverride: ScheduledExecutorService? = null,
+    /** Notifications for session state changes; tests can pass a subclass to count report notifications. */
+    private val notificationSink: SessionNotifications = SessionNotifications(app),
 ) {
 
     private val appPref = AppPref(app)
-    private val notifications = SessionNotifications(app)
+    private val notifications = notificationSink
     private val reportBuilder = SessionReportBuilder(
         app,
         store,
@@ -179,13 +183,14 @@ class SessionController internal constructor(
         ::onReportFailed,
         reportLogSource ?: StoreLogSource(app),
         videoValidator,
+        ::onVideoReconciled,
     )
     private val mainHandler = Handler(Looper.getMainLooper())
     private val storeReader = Executors.newSingleThreadExecutor { runnable ->
         Thread(runnable, "DevinSessionStoreRead").apply { isDaemon = true }
     }
     /** Checks and closes video files that no recorder reports on, off the thread that asked for it, and saves again what the store refused. */
-    private val fileExecutor: ScheduledExecutorService = Executors.newSingleThreadScheduledExecutor { runnable ->
+    private val fileExecutor: ScheduledExecutorService = fileExecutorOverride ?: Executors.newSingleThreadScheduledExecutor { runnable ->
         Thread(runnable, "DevinSessionFiles").apply { isDaemon = true }
     }
 
@@ -203,8 +208,32 @@ class SessionController internal constructor(
 
     /** Monotonic timestamp when a session entered report finalization, immune to wall-clock adjustments. */
     private val finalizingSinceElapsedMs = HashMap<String, Long>()
+
+    /** Session ids created or claimed in this process: startup recovery must never treat them as process death. */
+    private val locallyOwnedSessionIds = HashSet<String>()
+
+    /** Session ids deleted in this process, so a late worker never resurrects them. */
+    private val deletedSessionIds = HashSet<String>()
+
+    /** Sessions for which the report-ready notification was already posted in this process. */
+    private val notifiedReportSessions = HashSet<String>()
+
+    /** Single-owner coalescing state for unsaved retries: at most one retry is outstanding at a time. */
+    private var retryScheduled: Boolean = false
+    private var retryRunning: Boolean = false
+
     private val listeners = ArrayList<Listener>()
     private val lock = Any()
+
+    /** Serializes creating a session so two concurrent starts cannot both claim the single active slot. */
+    private val startLock = Any()
+
+    /**
+     * Per-session locks that serialize read-modify-write cycles on one session's files without
+     * holding [lock] across disk I/O. Lock order is always: startLock -> sessionIoLock -> lock.
+     */
+    private val sessionIoLocks = java.util.concurrent.ConcurrentHashMap<String, Any>()
+    private fun sessionIoLock(sessionId: String): Any = sessionIoLocks.computeIfAbsent(sessionId) { Any() }
 
     /** The recorder of the session being recorded, while the recording service runs. */
     @Volatile
@@ -218,7 +247,10 @@ class SessionController internal constructor(
     }
 
     /** Ends a session whose report did not complete in time, so that it cannot block the next one. */
-    private val staleCheckRunnable = Runnable { synchronized(lock) { expireStaleSessions() }; notifyChanged() }
+    private val staleCheckRunnable = Runnable {
+        expireStaleSessions()
+        notifyChanged()
+    }
 
     interface Listener {
         /** Called on the main thread after a session was added, changed or removed. */
@@ -246,9 +278,10 @@ class SessionController internal constructor(
             return SessionContract.response(SessionContract.STATUS_INVALID_REQUEST, "request_id is missing")
         }
         if (request.protocolVersion != SessionContract.PROTOCOL_VERSION) return outdated()
-        return synchronized(lock) {
+        return synchronized(startLock) {
             expireStaleSessions()
-            activeSession()?.let { active ->
+            val existing = loadAllEffective()
+            existing.firstOrNull { it.state.isActive }?.let { active ->
                 return if (active.requestId == request.requestId) {
                     SessionContract.response(SessionContract.STATUS_DUPLICATE, "This request was already accepted")
                 } else {
@@ -262,7 +295,7 @@ class SessionController internal constructor(
             if (ageMs > SessionContract.REQUEST_VALIDITY_MS || ageMs < -SessionContract.REQUEST_VALIDITY_MS) {
                 return SessionContract.response(SessionContract.STATUS_EXPIRED, "The request is $ageMs ms old")
             }
-            if (sessions().any { it.requestId == request.requestId }) {
+            if (existing.any { it.requestId == request.requestId }) {
                 return SessionContract.response(SessionContract.STATUS_EXPIRED, "This request was already used")
             }
             // The report is made of the logs of the app that is calling, which the binder named.
@@ -280,13 +313,19 @@ class SessionController internal constructor(
                 hostBuildLabel = request.hostBuildLabel,
                 sdkVersion = request.sdkVersion,
             )
-            try {
-                store.save(record)
-            } catch (exception: Exception) {
-                // The store could not be written, as when its storage is full. The client is told
-                // that its request was not taken, so that it does not wait for a session.
-                Log.e(TAG, "Session request ${request.requestId} could not be saved, so it was not accepted", exception)
-                return SessionContract.response(SessionContract.STATUS_INVALID_REQUEST, "Devin could not store the session: ${exception.message}")
+            synchronized(sessionIoLock(record.sessionId)) {
+                try {
+                    store.save(record)
+                } catch (exception: Exception) {
+                    // The store could not be written, as when its storage is full. The client is told
+                    // that its request was not taken, so that it does not wait for a session.
+                    Log.e(TAG, "Session request ${request.requestId} could not be saved, so it was not accepted", exception)
+                    return SessionContract.response(SessionContract.STATUS_INVALID_REQUEST, "Devin could not store the session: ${exception.message}")
+                }
+            }
+            synchronized(lock) {
+                locallyOwnedSessionIds.add(record.sessionId)
+                deletedSessionIds.remove(record.sessionId)
             }
             notifyChanged()
             SessionContract.sessionResponse(record.sessionId, record.state)
@@ -300,13 +339,11 @@ class SessionController internal constructor(
         val (protocolVersion, requestId) = readReference(extras)
             ?: return SessionContract.response(SessionContract.STATUS_INVALID_REQUEST, "protocol_version and request_id are needed")
         if (protocolVersion != SessionContract.PROTOCOL_VERSION) return outdated()
-        return synchronized(lock) {
-            expireStaleSessions()
-            // Another app's request gets the same answer as an unknown one.
-            val record = sessions().firstOrNull { it.requestId == requestId && it.clientPackage == caller }
-                ?: return SessionContract.response(SessionContract.STATUS_NOT_FOUND, "No session has this request")
-            SessionContract.sessionResponse(record.sessionId, record.state)
-        }
+        expireStaleSessions()
+        // Another app's request gets the same answer as an unknown one.
+        val record = sessions().firstOrNull { it.requestId == requestId && it.clientPackage == caller }
+            ?: return SessionContract.response(SessionContract.STATUS_NOT_FOUND, "No session has this request")
+        return SessionContract.sessionResponse(record.sessionId, record.state)
     }
 
     /** `cancelSession`: the client app gives its request back. Asking twice is not an error. */
@@ -316,13 +353,11 @@ class SessionController internal constructor(
         val (protocolVersion, requestId) = readReference(extras)
             ?: return SessionContract.response(SessionContract.STATUS_INVALID_REQUEST, "protocol_version and request_id are needed")
         if (protocolVersion != SessionContract.PROTOCOL_VERSION) return outdated()
-        return synchronized(lock) {
-            expireStaleSessions()
-            val record = sessions().firstOrNull { it.requestId == requestId && it.clientPackage == caller }
-                ?: return SessionContract.response(SessionContract.STATUS_NOT_FOUND, "No session has this request")
-            if (record.state.isActive) requestStop(record.sessionId, StopReason.HOST_CANCELLED)
-            SessionContract.response(SessionContract.STATUS_OK)
-        }
+        expireStaleSessions()
+        val record = sessions().firstOrNull { it.requestId == requestId && it.clientPackage == caller }
+            ?: return SessionContract.response(SessionContract.STATUS_NOT_FOUND, "No session has this request")
+        if (record.state.isActive) requestStop(record.sessionId, StopReason.HOST_CANCELLED)
+        return SessionContract.response(SessionContract.STATUS_OK)
     }
 
     /** The `protocol_version` and `request_id` of a call, or `null` when either cannot be read. */
@@ -411,9 +446,9 @@ class SessionController internal constructor(
         if (clientPackage !in clients) return null
         val installed = installedVersionOf(clientPackage)
         val buildLabel = installedBuildLabelOf(clientPackage)
-        return synchronized(lock) {
+        return synchronized(startLock) {
             expireStaleSessions()
-            if (activeSession() != null) return null
+            if (loadAllEffective().any { it.state.isActive }) return null
             val record = SessionRecord(
                 sessionId = UUID.randomUUID().toString(),
                 source = SessionSource.NOTIFICATION,
@@ -424,13 +459,19 @@ class SessionController internal constructor(
                 hostVersionCode = installed?.let { versionCodeOf(it) },
                 hostBuildLabel = buildLabel,
             )
-            try {
-                store.save(record)
-            } catch (exception: Exception) {
-                // The store could not be written, as when its storage is full. No session was started,
-                // and nothing is left for a later start to trip over.
-                Log.e(TAG, "A session for $clientPackage could not be saved, so it was not started", exception)
-                return null
+            synchronized(sessionIoLock(record.sessionId)) {
+                try {
+                    store.save(record)
+                } catch (exception: Exception) {
+                    // The store could not be written, as when its storage is full. No session was started,
+                    // and nothing is left for a later start to trip over.
+                    Log.e(TAG, "A session for $clientPackage could not be saved, so it was not started", exception)
+                    return null
+                }
+            }
+            synchronized(lock) {
+                locallyOwnedSessionIds.add(record.sessionId)
+                deletedSessionIds.remove(record.sessionId)
             }
             notifyChanged()
             record
@@ -469,58 +510,81 @@ class SessionController internal constructor(
      * can be taken once and only within its validity window, so a second launch of the consent
      * screen shows nothing. Returns `null` when there is nothing left to ask consent for.
      */
-    fun takeForConsent(requestId: String?, sessionId: String?): SessionRecord? = synchronized(lock) {
+    fun takeForConsent(requestId: String?, sessionId: String?): SessionRecord? {
         expireStaleSessions()
-        // A request is found by its id only: an empty id must not match a session that has none.
         val wantedRequestId = requestId?.takeIf { it.isNotBlank() }
-        val record = if (sessionId != null) effectiveRecordLocked(sessionId) else if (wantedRequestId != null) loadAllEffectiveLocked().firstOrNull { it.requestId == wantedRequestId } else null
-        if (record == null || record.state != SessionState.PENDING_CONSENT || record.consentShownAtUtcMs != null) {
-            return null
-        }
-        record.copy(consentShownAtUtcMs = System.currentTimeMillis()).also {
+        val targetId = if (sessionId != null) {
+            sessionId
+        } else if (wantedRequestId != null) {
+            // A request is found by its id only: an empty id must not match a session that has none.
+            loadAllEffective().firstOrNull { it.requestId == wantedRequestId }?.sessionId
+        } else {
+            null
+        } ?: return null
+
+        val saved = synchronized(sessionIoLock(targetId)) {
+            val record = readEffectiveRecord(targetId) ?: return null
+            if (record.state != SessionState.PENDING_CONSENT || record.consentShownAtUtcMs != null) return null
+            val updated = record.copy(consentShownAtUtcMs = System.currentTimeMillis())
             try {
-                store.save(it)
+                store.save(updated)
+                updated
             } catch (exception: Exception) {
-                Log.e(TAG, "Consent timestamp of session ${it.sessionId} could not be saved", exception)
+                Log.e(TAG, "Consent timestamp of session $targetId could not be saved", exception)
                 return null
             }
-            notifyChanged()
         }
+        synchronized(lock) {
+            locallyOwnedSessionIds.add(saved.sessionId)
+            deletedSessionIds.remove(saved.sessionId)
+        }
+        notifyChanged()
+        return saved
     }
 
     /** Android's capture prompt was approved. The caller then starts [RecordingService]. */
-    fun onConsentGranted(sessionId: String): SessionRecord? = synchronized(lock) {
-        val record = effectiveRecordLocked(sessionId) ?: return null
-        // The prompt was answered after the session ended (it expired, or was cancelled): nothing starts.
-        if (record.state != SessionState.PENDING_CONSENT) return null
-        val nanos = System.nanoTime()
-        record.copy(
-            state = SessionState.RECORDING,
-            recordingStartedAtUtcMs = System.currentTimeMillis(),
-            recordingStartedNanos = nanos,
-        ).also {
+    fun onConsentGranted(sessionId: String): SessionRecord? {
+        val saved = synchronized(sessionIoLock(sessionId)) {
+            val record = readEffectiveRecord(sessionId) ?: return null
+            // The prompt was answered after the session ended (it expired, or was cancelled): nothing starts.
+            if (record.state != SessionState.PENDING_CONSENT) return null
+            val updated = record.copy(
+                state = SessionState.RECORDING,
+                recordingStartedAtUtcMs = System.currentTimeMillis(),
+                recordingStartedNanos = System.nanoTime(),
+            )
             try {
-                store.save(it)
+                store.save(updated)
+                updated
             } catch (exception: Exception) {
                 Log.e(TAG, "Recording start of session $sessionId could not be saved", exception)
                 return null
             }
-            notifyChanged()
         }
+        synchronized(lock) {
+            locallyOwnedSessionIds.add(sessionId)
+            deletedSessionIds.remove(sessionId)
+        }
+        notifyChanged()
+        return saved
     }
 
     /** Android's capture prompt was declined, or closed without an answer. */
-    fun onConsentDenied(sessionId: String, declined: Boolean) = synchronized(lock) {
-        val record = effectiveRecordLocked(sessionId) ?: return
-        if (record.state != SessionState.PENDING_CONSENT) return
-        end(record, SessionState.CANCELLED, if (declined) StopReason.CONSENT_DENIED else StopReason.EXPIRED)
+    fun onConsentDenied(sessionId: String, declined: Boolean) {
+        synchronized(sessionIoLock(sessionId)) {
+            val record = readEffectiveRecord(sessionId) ?: return
+            if (record.state != SessionState.PENDING_CONSENT) return
+            end(record, SessionState.CANCELLED, if (declined) StopReason.CONSENT_DENIED else StopReason.EXPIRED)
+        }
     }
 
     /** The recording could not start after consent was given. */
-    fun onRecordingFailedToStart(sessionId: String, detail: String) = synchronized(lock) {
-        val record = effectiveRecordLocked(sessionId) ?: return
-        if (!record.state.isActive) return
-        end(record, SessionState.CANCELLED, StopReason.ERROR, detail)
+    fun onRecordingFailedToStart(sessionId: String, detail: String) {
+        synchronized(sessionIoLock(sessionId)) {
+            val record = readEffectiveRecord(sessionId) ?: return
+            if (!record.state.isActive) return
+            end(record, SessionState.CANCELLED, StopReason.ERROR, detail)
+        }
     }
 
     // --- Stops: every path ends in closeVideo, or in a cancelled session without a frame. ---
@@ -529,40 +593,47 @@ class SessionController internal constructor(
      * Stops [sessionId], whatever its state. Asking again while it is already stopping changes
      * nothing, so the video is finalized once.
      */
-    fun requestStop(sessionId: String, reason: StopReason, detail: String? = null) = synchronized(lock) {
-        val record = effectiveRecordLocked(sessionId) ?: return
-        val now = System.currentTimeMillis()
-        when (record.state) {
-            SessionState.PENDING_CONSENT -> end(record, SessionState.CANCELLED, reason, detail)
-            SessionState.RECORDING -> {
-                val stopping = record.copy(
-                    state = SessionState.FINALIZING,
-                    stopRequestedAtUtcMs = now,
-                    stopReason = reason,
-                    detail = detail ?: record.detail,
-                )
-                try {
-                    store.save(stopping)
-                } catch (exception: Exception) {
-                    // The store could not be written, as when its storage is full. The screen stops
-                    // being captured whatever happens to the store: the stop is saved when it can be.
-                    Log.e(TAG, "The stop of session $sessionId could not be saved. It is saved when the store takes writes again.", exception)
-                    unsavedStops[sessionId] = UnsavedStop(now, reason, detail ?: record.detail)
-                    scheduleUnsavedRetry()
+    fun requestStop(sessionId: String, reason: StopReason, detail: String? = null) {
+        var stopRecorder = false
+        var closeWithoutRecorder = false
+        synchronized(sessionIoLock(sessionId)) {
+            val record = readEffectiveRecord(sessionId) ?: return
+            val now = System.currentTimeMillis()
+            when (record.state) {
+                SessionState.PENDING_CONSENT -> end(record, SessionState.CANCELLED, reason, detail)
+                SessionState.RECORDING -> {
+                    val stopping = record.copy(
+                        state = SessionState.FINALIZING,
+                        stopRequestedAtUtcMs = now,
+                        stopReason = reason,
+                        detail = detail ?: record.detail,
+                    )
+                    try {
+                        store.save(stopping)
+                    } catch (exception: Exception) {
+                        // The store could not be written, as when its storage is full. The screen stops
+                        // being captured whatever happens to the store: the stop is saved when it can be.
+                        Log.e(TAG, "The stop of session $sessionId could not be saved. It is saved when the store takes writes again.", exception)
+                        synchronized(lock) { unsavedStops[sessionId] = UnsavedStop(now, reason, detail ?: record.detail) }
+                        scheduleUnsavedRetry()
+                    }
+                    if (recorder?.sessionId == sessionId) {
+                        stopRecorder = true
+                    } else {
+                        closeWithoutRecorder = true
+                    }
                 }
-                notifyChanged()
-                val activeRecorder = recorder
-                if (activeRecorder?.sessionId == sessionId) {
-                    // The recorder closes the file on its own thread and reports back.
-                    activeRecorder.requestStop()
-                } else {
-                    // No recorder is running, so nothing will report: what was saved of the recording is all there is.
-                    // The file is checked and closed off this thread, which may be Devin's main thread.
-                    closeFromSaved(sessionId, failure = null, reasonIfNeverStopped = reason)
-                }
+                // Already stopping, or already over.
+                else -> Unit
             }
-            // Already stopping, or already over.
-            else -> Unit
+        }
+        notifyChanged()
+        if (stopRecorder) {
+            recorder?.takeIf { it.sessionId == sessionId }?.requestStop()
+        } else if (closeWithoutRecorder) {
+            // No recorder is running, so nothing will report: what was saved of the recording is all there is.
+            // The file is checked and closed off this thread, which may be Devin's main thread.
+            closeFromSaved(sessionId, failure = null, reasonIfNeverStopped = reason)
         }
     }
 
@@ -582,23 +653,27 @@ class SessionController internal constructor(
      */
     private fun finishVideo(sessionId: String, result: RecordingResult, failure: String?, reasonIfNeverStopped: StopReason) {
         // `RECORDING` as well as `FINALIZING`: the recorder can also close the file by itself, after an error.
-        if (synchronized(lock) { effectiveRecordLocked(sessionId)?.state?.isActive } != true) return
+        if (readEffectiveRecord(sessionId)?.state?.isActive != true) return
         val readability = readabilityOf(sessionId, result)
-        synchronized(lock) {
-            // The session may have changed while its file was checked. A stop that could not be
-            // saved is applied now, so that the session ends with the reason the tester asked for.
-            val record = store.load(sessionId)?.takeIf { it.state.isActive }?.let(::withUnsavedStop) ?: return
+        synchronized(sessionIoLock(sessionId)) {
+            val loaded = store.load(sessionId)?.takeIf { it.state.isActive } ?: return
+            val record = withUnsavedStop(loaded)
             try {
                 closeVideo(record, result, failure, reasonIfNeverStopped, readability)
-                unsavedStops.remove(sessionId)
-                unsavedCloses.remove(sessionId)
+                synchronized(lock) {
+                    unsavedStops.remove(sessionId)
+                    unsavedCloses.remove(sessionId)
+                }
             } catch (exception: Exception) {
                 // The store could not be written, as when its storage is full. The session stays
                 // open, as unfinished, and its end is saved when the store takes writes again.
                 Log.e(TAG, "The end of session $sessionId could not be saved. It is saved when the store takes writes again.", exception)
                 val nowElapsed = SystemClock.elapsedRealtime()
-                finalizingSinceElapsedMs.putIfAbsent(sessionId, nowElapsed)
-                unsavedCloses[sessionId] = UnsavedClose(result, failure, reasonIfNeverStopped, readability, System.currentTimeMillis(), nowElapsed)
+                val nowUtc = System.currentTimeMillis()
+                synchronized(lock) {
+                    finalizingSinceElapsedMs.putIfAbsent(sessionId, nowElapsed)
+                    unsavedCloses[sessionId] = UnsavedClose(result, failure, reasonIfNeverStopped, readability, nowUtc, nowElapsed)
+                }
                 armStaleCheck()
                 scheduleUnsavedRetry()
             }
@@ -620,77 +695,145 @@ class SessionController internal constructor(
 
     /** A recording with the stop that could not be saved for it applied, or the recording itself when there is none. */
     private fun withUnsavedStop(record: SessionRecord): SessionRecord {
-        val stop = unsavedStops[record.sessionId] ?: return record
+        val stop = synchronized(lock) { unsavedStops[record.sessionId] } ?: return record
         if (record.state != SessionState.RECORDING) return record
         return record.copy(state = SessionState.FINALIZING, stopRequestedAtUtcMs = stop.stopRequestedAtUtcMs, stopReason = stop.reason, detail = stop.detail)
     }
 
-    /** Saves again what the store could not take, until it takes writes. Runs off the main thread. */
-    private fun retryUnsaved() {
-        val pendingCompletions = synchronized(lock) {
-            unsavedStops.entries.toList().forEach { (sessionId, _) ->
-                try {
-                    // Only a session that is still recording gets the stop: one that moved on saved it another way.
+    /**
+     * Saves again what the store could not take, until it takes writes. Runs on [fileExecutor] under
+     * the single-owner retry slot. Snapshots are taken under [lock] and applied per session under
+     * its I/O lock, removing entries conditionally so work that arrives mid-retry is never lost.
+     */
+    private fun retryUnsavedBody() {
+        val stopsSnapshot = synchronized(lock) { unsavedStops.entries.map { it.key to it.value } }
+        for ((sessionId, stop) in stopsSnapshot) {
+            if (isDeleted(sessionId)) {
+                synchronized(lock) { unsavedStops.remove(sessionId, stop) }
+                continue
+            }
+            try {
+                synchronized(sessionIoLock(sessionId)) {
                     val record = store.load(sessionId)?.takeIf { it.state == SessionState.RECORDING }
-                    if (record != null) store.save(withUnsavedStop(record))
-                    unsavedStops.remove(sessionId)
-                } catch (exception: Exception) {
-                    Log.w(TAG, "The stop of session $sessionId could still not be saved", exception)
+                    if (record != null) {
+                        store.save(
+                            record.copy(
+                                state = SessionState.FINALIZING,
+                                stopRequestedAtUtcMs = stop.stopRequestedAtUtcMs,
+                                stopReason = stop.reason,
+                                detail = stop.detail,
+                            ),
+                        )
+                    }
                 }
+                synchronized(lock) { unsavedStops.remove(sessionId, stop) }
+            } catch (exception: Exception) {
+                Log.w(TAG, "The stop of session $sessionId could still not be saved", exception)
             }
-            unsavedCloses.entries.toList().forEach { (sessionId, close) ->
-                try {
+        }
+
+        val closesSnapshot = synchronized(lock) { unsavedCloses.entries.map { it.key to it.value } }
+        for ((sessionId, close) in closesSnapshot) {
+            if (isDeleted(sessionId)) {
+                synchronized(lock) { unsavedCloses.remove(sessionId, close) }
+                continue
+            }
+            try {
+                var closed = false
+                synchronized(sessionIoLock(sessionId)) {
                     val record = store.load(sessionId)?.takeIf { it.state.isActive && !it.isVideoClosed }?.let(::withUnsavedStop)
-                    if (record != null) closeVideo(record, close.result, close.failure, close.reasonIfNeverStopped, close.readability)
-                    unsavedCloses.remove(sessionId)
-                    unsavedStops.remove(sessionId)
-                    unsavedTerminalOverlays.remove(sessionId)
-                } catch (exception: Exception) {
-                    Log.w(TAG, "The end of session $sessionId could still not be saved", exception)
+                    if (record != null) {
+                        closeVideo(record, close.result, close.failure, close.reasonIfNeverStopped, close.readability)
+                        closed = true
+                    }
                 }
+                if (closed) {
+                    synchronized(lock) {
+                        unsavedCloses.remove(sessionId, close)
+                        unsavedTerminalOverlays.remove(sessionId)
+                    }
+                }
+            } catch (exception: Exception) {
+                Log.w(TAG, "The end of session $sessionId could still not be saved", exception)
             }
-            unsavedCompletions.toList()
         }
 
-        // Complete sessions whose report/companions are already valid on disk, validating outside the controller lock.
+        val pendingCompletions = synchronized(lock) { unsavedCompletions.toList() }
         pendingCompletions.forEach { sessionId ->
-            completeSession(sessionId)
+            if (!isDeleted(sessionId)) completeSession(sessionId)
         }
 
-        val needsMoreRetries = synchronized(lock) {
-            unsavedTerminalOverlays.entries.toList().forEach { (sessionId, overlay) ->
-                if (sessionId in unsavedCompletions) return@forEach
-                try {
-                    store.save(overlay)
-                    unsavedTerminalOverlays.remove(sessionId)
-                } catch (exception: Exception) {
-                    Log.w(TAG, "The terminal state of session $sessionId could still not be saved", exception)
-                }
-            }
-            unsavedStops.isNotEmpty() || unsavedCloses.isNotEmpty() || unsavedCompletions.isNotEmpty() || unsavedTerminalOverlays.isNotEmpty()
+        val overlaysSnapshot = synchronized(lock) {
+            unsavedTerminalOverlays.entries.filter { (id, _) -> id !in unsavedCompletions }.map { it.key to it.value }
         }
-        if (needsMoreRetries) scheduleUnsavedRetry()
+        for ((sessionId, overlay) in overlaysSnapshot) {
+            if (isDeleted(sessionId)) {
+                synchronized(lock) { unsavedTerminalOverlays.remove(sessionId, overlay) }
+                continue
+            }
+            try {
+                synchronized(sessionIoLock(sessionId)) { store.save(overlay) }
+                synchronized(lock) {
+                    unsavedTerminalOverlays.remove(sessionId, overlay)
+                    finalizingSinceElapsedMs.remove(sessionId)
+                }
+            } catch (exception: Exception) {
+                Log.w(TAG, "The terminal state of session $sessionId could still not be saved", exception)
+            }
+        }
     }
 
+    private fun hasUnsavedWorkLocked(): Boolean =
+        unsavedStops.isNotEmpty() || unsavedCloses.isNotEmpty() || unsavedCompletions.isNotEmpty() || unsavedTerminalOverlays.isNotEmpty()
+
+    /**
+     * Coalescing retry scheduler: at most one retry is queued or running at a time. A follow-up
+     * retry is scheduled only if unsaved work remains once the running attempt finishes.
+     */
     private fun scheduleUnsavedRetry() {
-        fileExecutor.schedule(
-            {
-                retryUnsaved()
-                notifyChanged()
-            },
-            unsavedRetryMs,
-            TimeUnit.MILLISECONDS,
-        )
+        val shouldSchedule = synchronized(lock) {
+            if (retryScheduled || retryRunning) {
+                false
+            } else {
+                retryScheduled = true
+                true
+            }
+        }
+        if (!shouldSchedule) return
+        try {
+            fileExecutor.schedule(
+                {
+                    synchronized(lock) {
+                        retryScheduled = false
+                        retryRunning = true
+                    }
+                    try {
+                        retryUnsavedBody()
+                    } finally {
+                        val needsMore = synchronized(lock) {
+                            retryRunning = false
+                            hasUnsavedWorkLocked()
+                        }
+                        if (needsMore) scheduleUnsavedRetry()
+                    }
+                    notifyChanged()
+                },
+                unsavedRetryMs,
+                TimeUnit.MILLISECONDS,
+            )
+        } catch (exception: Exception) {
+            synchronized(lock) { retryScheduled = false }
+            throw exception
+        }
     }
 
     /**
      * Closes the video of a session that no recorder will report on, from what was saved of the
-     * recording. [failure] is what kept the recorder from reporting, or `null` when the tester
-     * stopped a session whose recorder was already gone; a recording that was never stopped then
-     * ends with [reasonIfNeverStopped]. Returns at once; the file is closed on another thread.
+     * recording. Returns at once; the file is closed on another thread.
      */
     private fun closeFromSaved(sessionId: String, failure: String?, reasonIfNeverStopped: StopReason = StopReason.ERROR) = fileExecutor.execute {
-        val record = synchronized(lock) { store.load(sessionId)?.takeIf { it.state.isActive && !it.isVideoClosed } } ?: return@execute
+        if (isDeleted(sessionId)) return@execute
+        val record = store.load(sessionId)?.takeIf { it.state.isActive && !it.isVideoClosed } ?: return@execute
         finishVideo(sessionId, RecordingResult.savedProgress(record), failure, reasonIfNeverStopped)
     }
 
@@ -698,35 +841,36 @@ class SessionController internal constructor(
     private class VideoReadability(val writtenBytes: Long, val readable: Boolean)
 
     /**
-     * Whether the closed video file of [sessionId] can be offered to the tester: it holds frames,
-     * has bytes, and Android can read it. Reads the file, so it runs without the lock and off the
-     * main thread.
+     * Whether the closed video file of [sessionId] can be offered to the tester. Reads the file,
+     * so it runs without [lock] and off the main thread. Pass [expectedSizeBytes] for an already
+     * closed video so truncation or growth relative to its closed byte count is caught.
      */
-    private fun readabilityOf(sessionId: String, result: RecordingResult): VideoReadability {
+    private fun readabilityOf(sessionId: String, result: RecordingResult, expectedSizeBytes: Long = 0L): VideoReadability {
         val videoFile = store.videoFile(sessionId)
         val writtenBytes = videoFile.takeIf { it.isFile }?.length() ?: 0L
-        val readable = result.frameCount > 0 && writtenBytes > 0L && runCatching { videoValidator(videoFile) }
-            .onFailure { Log.w(TAG, "The video file of session $sessionId could not be checked", it) }
-            .getOrDefault(false)
+        val sizeMatches = expectedSizeBytes <= 0L || writtenBytes == expectedSizeBytes
+        val readable = result.frameCount > 0 && writtenBytes > 0L && sizeMatches &&
+            runCatching { videoValidator(videoFile, expectedSizeBytes, result.frameCount) }
+                .onFailure { Log.w(TAG, "The video file of session $sessionId could not be checked", it) }
+                .getOrDefault(false)
         return VideoReadability(writtenBytes, readable)
     }
 
+    /** Whether the stored video expected by [record] is present and matches what was closed. */
+    private fun storedVideoUsable(record: SessionRecord): Boolean {
+        if (record.frameCount <= 0) return false
+        val readability = readabilityOf(record.sessionId, RecordingResult.savedProgress(record), record.videoSizeBytes)
+        return readability.readable && (record.videoSizeBytes <= 0L || readability.writtenBytes == record.videoSizeBytes)
+    }
+
+    private fun expectsVideo(record: SessionRecord): Boolean = record.frameCount > 0 && (record.videoSizeBytes > 0L || record.hasVideo)
+
     /**
-     * The video file is closed. This is the one path by which a recording becomes final: the
-     * recorder reports into it, a stop without a recorder goes straight to it, and a session
-     * found unfinished when Devin starts is closed through it as well.
-     *
-     * A file that Android cannot read is removed, since nothing can play it. With no frame
-     * recorded the session is cancelled and nothing is kept. With frames recorded, the session
-     * stays open as `FINALIZING` until its report is written and checked.
-     *
-     * [readability] is what [readabilityOf] found when it looked at the file, before the lock was
-     * taken: nothing here reads the video.
+     * The video file is closed. Runs under [sessionIoLock] of [record.sessionId] without holding
+     * [lock] across storage writes. [readability] was computed before acquiring the lock.
      */
     private fun closeVideo(record: SessionRecord, result: RecordingResult, failure: String?, reasonIfNeverStopped: StopReason, readability: VideoReadability) {
-        // A file is closed once. A second report about it, from a path that lost the race, changes nothing.
-        if (record.isVideoClosed) return
-        val videoFile = store.videoFile(record.sessionId)
+        if (record.isVideoClosed || isDeleted(record.sessionId)) return
         val readable = readability.readable
         val closed = record.copy(
             frameCount = result.frameCount,
@@ -748,12 +892,16 @@ class SessionController internal constructor(
         if (!readable) store.deleteVideo(record.sessionId)
         if (ended.frameCount == 0) {
             // Nothing of the screen was recorded. There is no video, so there is no report to make either.
-            finalizingSinceElapsedMs.remove(ended.sessionId)
             store.save(ended.copy(state = SessionState.CANCELLED, detail = ended.detail ?: NO_FRAME_DETAIL))
+            synchronized(lock) {
+                unsavedCompletions.remove(ended.sessionId)
+                finalizingSinceElapsedMs.remove(ended.sessionId)
+            }
         } else {
-            // `FINALIZING` whatever the state was: the recorder can close the file by itself, after an error.
-            finalizingSinceElapsedMs.putIfAbsent(ended.sessionId, SystemClock.elapsedRealtime())
             store.save(ended.copy(state = SessionState.FINALIZING, stopReason = ended.stopReason ?: reasonIfNeverStopped))
+            synchronized(lock) {
+                finalizingSinceElapsedMs.putIfAbsent(ended.sessionId, SystemClock.elapsedRealtime())
+            }
             // The report waits for the lines that are still on their way to Devin.
             reportBuilder.buildLater(ended.sessionId, reportDelayMs)
             armStaleCheck()
@@ -761,110 +909,146 @@ class SessionController internal constructor(
         notifyChanged()
     }
 
-    /** The report of a session is written and checked: the session is complete. Called on the report thread. */
+    // --- Report completion and reconciliation (no [lock] held across disk I/O) ---
+
     private fun onReportBuilt(sessionId: String) {
-        val record = completeSession(sessionId)
+        completeSession(sessionId)
         notifyChanged()
-        // The "report ready" notification is for a session that just became ready to share.
-        val summary = reportBuilder.summary(sessionId)
-        if (record != null && summary != null && notifications.areNotificationsEnabled()) notifications.showReport(record, summary)
     }
 
+    private fun onVideoReconciled(sessionId: String) {
+        synchronized(lock) {
+            unsavedCompletions.remove(sessionId)
+            unsavedTerminalOverlays.remove(sessionId)
+        }
+    }
+
+    private fun endedRecordFor(record: SessionRecord): SessionRecord =
+        if (record.state == SessionState.INCOMPLETE && record.reportFailure == null) record else record.asEnded()
+
     /**
-     * Ends a session as `READY` or `INCOMPLETE`, now that a complete artifact set describes it.
-     * `READY` is published only when the report, companion HAR and playable video are all valid
-     * AND the terminal record has been durably saved.
-     *
-     * File and companion validation runs outside [lock] so slow storage never blocks other calls;
-     * state is rechecked under [lock] before committing.
+     * Ends a session as `READY` or `INCOMPLETE`, now that a complete artifact set describes it,
+     * and posts its "report ready" notification at most once per process, after the terminal
+     * record has been durably saved. Retry-completed sessions notify too.
      */
     private fun completeSession(sessionId: String): SessionRecord? {
-        val candidate = synchronized(lock) {
-            val disk = store.load(sessionId)?.let(::withUnsavedStop) ?: return null
-            if ((!disk.waitsOnlyForReport && sessionId !in unsavedCompletions) || !disk.isVideoClosed) return null
-            disk
-        }
-        val expectedEnded = candidate.asEnded()
-        if (!reportBuilder.hasValidArtifacts(candidate, expectedState = expectedEnded.state)) return null
-        return synchronized(lock) {
+        if (isDeleted(sessionId)) return null
+        val ended: SessionRecord
+        var newlyCompleted = false
+        synchronized(sessionIoLock(sessionId)) {
+            val candidateDisk = store.load(sessionId)?.let(::withUnsavedStop) ?: return null
+            val inUnsaved = synchronized(lock) { sessionId in unsavedCompletions }
+            if ((!candidateDisk.waitsOnlyForReport && !inUnsaved) || !candidateDisk.isVideoClosed) return null
+            val expectedEnded = endedRecordFor(candidateDisk)
+            if (!reportBuilder.hasValidArtifacts(candidateDisk, expectedState = expectedEnded.state)) return null
+
             val currentDisk = store.load(sessionId)?.let(::withUnsavedStop) ?: return null
-            if ((!currentDisk.waitsOnlyForReport && sessionId !in unsavedCompletions) || !currentDisk.isVideoClosed) return null
-            val ended = currentDisk.asEnded()
-            if (ended != expectedEnded) return null
+            val stillInUnsaved = synchronized(lock) { sessionId in unsavedCompletions }
+            if ((!currentDisk.waitsOnlyForReport && !stillInUnsaved) || !currentDisk.isVideoClosed) return null
+            if (isDeleted(sessionId)) return null
+            val target = endedRecordFor(currentDisk)
+            if (target != expectedEnded) return null
             try {
-                store.save(ended)
+                store.save(target)
+            } catch (exception: Exception) {
+                Log.e(TAG, "The completed state of session $sessionId could not be saved; retrying when storage is writable", exception)
+                synchronized(lock) {
+                    unsavedCompletions.add(sessionId)
+                    finalizingSinceElapsedMs.putIfAbsent(sessionId, SystemClock.elapsedRealtime())
+                }
+                armStaleCheck()
+                scheduleUnsavedRetry()
+                return null
+            }
+            ended = target
+            synchronized(lock) {
                 unsavedCompletions.remove(sessionId)
                 unsavedTerminalOverlays.remove(sessionId)
                 finalizingSinceElapsedMs.remove(sessionId)
-                mainHandler.removeCallbacks(staleCheckRunnable)
-                ended
-            } catch (exception: Exception) {
-                Log.e(TAG, "The completed state of session $sessionId could not be saved; retrying when storage is writable", exception)
-                unsavedCompletions.add(sessionId)
-                finalizingSinceElapsedMs.putIfAbsent(sessionId, SystemClock.elapsedRealtime())
-                armStaleCheck()
-                scheduleUnsavedRetry()
-                null
+                newlyCompleted = notifiedReportSessions.add(sessionId)
             }
         }
+        mainHandler.removeCallbacks(staleCheckRunnable)
+        if (newlyCompleted) {
+            val summary = reportBuilder.summary(sessionId)
+            if (summary != null && notifications.areNotificationsEnabled()) notifications.showReport(ended, summary)
+        }
+        return ended
     }
 
     /**
-     * Brings a session whose video is closed in line with its report and companions without
-     * holding [lock] across file reads. Companion HAR and video files are revalidated: unreadable
-     * video is removed and reflected as `INCOMPLETE`, and missing or mismatched companions are
-     * rebuilt.
+     * Brings a session whose video is closed in line with its report and companions. Video
+     * readability and byte parity are checked for every video-bearing non-CANCELLED record
+     * (including persisted `READY`): an unreadable or missing video is removed and the session
+     * persisted `INCOMPLETE` with a reason and its report rebuilt before export.
      */
     private fun settleReportOf(sessionId: String) {
-        val snapshot = synchronized(lock) {
-            store.load(sessionId)?.let(::withUnsavedStop)
-        } ?: return
-        if (snapshot.state == SessionState.CANCELLED || !snapshot.isVideoClosed) return
+        val snapshot = readEffectiveRecord(sessionId) ?: return
+        if (snapshot.state == SessionState.CANCELLED || !snapshot.isVideoClosed || isDeleted(sessionId)) return
 
-        if (snapshot.videoSizeBytes > 0L && snapshot.waitsOnlyForReport) {
-            val videoCheck = readabilityOf(sessionId, RecordingResult.savedProgress(snapshot))
-            if (!videoCheck.readable) {
-                val degraded = synchronized(lock) {
-                    val current = store.load(sessionId)?.let(::withUnsavedStop) ?: return
-                    if (current.state == SessionState.CANCELLED || !current.isVideoClosed || !current.waitsOnlyForReport) return
-                    store.deleteVideo(sessionId)
-                    val withoutBadVideo = current.copy(
-                        videoSizeBytes = 0L,
-                        detail = current.detail ?: UNREADABLE_VIDEO_DETAIL,
-                    )
-                    saveOrOverlayLocked(withoutBadVideo)
-                    withoutBadVideo
-                }
+        if (expectsVideo(snapshot) && !storedVideoUsable(snapshot)) {
+            val degraded = degradeBrokenVideo(sessionId) ?: return
+            if (!isDeleted(sessionId)) {
                 reportBuilder.buildLater(sessionId, remainingDeliveryWindowMs(degraded))
                 armStaleCheck()
-                return
             }
+            return
         }
 
-        val validOrAligned = reportBuilder.hasValidArtifacts(snapshot, expectedState = snapshot.asEnded().state) ||
+        val targetState = reportBuilder.targetEndedStateOf(snapshot)
+        val validOrAligned = reportBuilder.hasValidArtifacts(snapshot, expectedState = targetState) ||
             reportBuilder.alignReportWith(snapshot)
         if (validOrAligned) {
             completeSession(sessionId)
         } else {
-            val current = synchronized(lock) {
+            val current = synchronized(sessionIoLock(sessionId)) {
                 store.load(sessionId)?.let(::withUnsavedStop)
-                    ?.takeIf { it.state != SessionState.CANCELLED && it.isVideoClosed }
-                    ?.also {
-                        if (it.waitsOnlyForReport) {
-                            finalizingSinceElapsedMs.putIfAbsent(sessionId, SystemClock.elapsedRealtime())
-                        }
-                    }
+                    ?.takeIf { it.state != SessionState.CANCELLED && it.isVideoClosed && !isDeleted(sessionId) }
             } ?: return
+            synchronized(lock) {
+                if (current.waitsOnlyForReport) {
+                    finalizingSinceElapsedMs.putIfAbsent(sessionId, SystemClock.elapsedRealtime())
+                }
+            }
             reportBuilder.buildLater(sessionId, remainingDeliveryWindowMs(current))
             armStaleCheck()
         }
     }
 
-    /**
-     * How much of the time late lines are given is left for a session whose capture stopped when
-     * [record] says. Nothing is left when the capture stopped a long time ago, or when its moment
-     * is not known.
-     */
+    /** Persists `INCOMPLETE` without the broken video; returns the degraded record, or null if deleted/cancelled. */
+    private fun degradeBrokenVideo(sessionId: String): SessionRecord? {
+        var failedSave = false
+        val degraded = synchronized(sessionIoLock(sessionId)) {
+            val current = readEffectiveRecord(sessionId) ?: return null
+            if (current.state == SessionState.CANCELLED || !current.isVideoClosed || isDeleted(sessionId)) return null
+            store.deleteVideo(sessionId)
+            val updated = current.copy(
+                state = SessionState.INCOMPLETE,
+                videoSizeBytes = 0L,
+                detail = current.detail ?: UNREADABLE_VIDEO_DETAIL,
+                reportFailure = null,
+            )
+            try {
+                store.save(updated)
+                updated
+            } catch (exception: Exception) {
+                Log.e(TAG, "Could not persist degraded INCOMPLETE state of session $sessionId", exception)
+                failedSave = true
+                synchronized(lock) {
+                    unsavedTerminalOverlays[sessionId] = updated
+                    finalizingSinceElapsedMs.putIfAbsent(sessionId, SystemClock.elapsedRealtime())
+                }
+                updated
+            }
+        }
+        if (failedSave) {
+            scheduleUnsavedRetry()
+            // Rebuild report for the overlay state so a later export once saved is consistent.
+        }
+        notifyChanged()
+        return degraded
+
+    }
     private fun remainingDeliveryWindowMs(record: SessionRecord): Long {
         val stoppedAtUtcMs = record.captureStoppedAtUtcMs ?: return 0L
         return (reportDelayMs - (System.currentTimeMillis() - stoppedAtUtcMs)).coerceIn(0L, reportDelayMs)
@@ -877,54 +1061,92 @@ class SessionController internal constructor(
     }
 
     /** The report of a session could not be written. Called on the report thread. */
-    private fun onReportFailed(sessionId: String, error: String) = synchronized(lock) {
-        val record = store.load(sessionId)?.let(::withUnsavedStop) ?: return
+    private fun onReportFailed(sessionId: String, error: String) {
         Log.e(TAG, "The report of session $sessionId could not be built: $error")
-        if (!record.waitsOnlyForReport || !record.isVideoClosed) return
-        // The video is kept. The session ends as incomplete and says why it has no report.
-        // Everything the report needs stays with the video, so building it again is possible.
-        unsavedCompletions.remove(sessionId)
-        finalizingSinceElapsedMs.remove(sessionId)
-        val failed = record.copy(state = SessionState.INCOMPLETE, reportFailure = "The report could not be built: $error")
-        saveOrOverlayLocked(failed)
-        mainHandler.removeCallbacks(staleCheckRunnable)
+        var failedSaved = false
+        synchronized(sessionIoLock(sessionId)) {
+            val record = store.load(sessionId)?.let(::withUnsavedStop) ?: return
+            if (!record.waitsOnlyForReport || !record.isVideoClosed || isDeleted(sessionId)) return
+            synchronized(lock) {
+                unsavedCompletions.remove(sessionId)
+                finalizingSinceElapsedMs.remove(sessionId)
+            }
+            val failed = record.copy(state = SessionState.INCOMPLETE, reportFailure = "The report could not be built: $error")
+            saveOrOverlay(failed)
+            failedSaved = true
+        }
+        if (failedSaved) mainHandler.removeCallbacks(staleCheckRunnable)
         notifyChanged()
     }
 
     /**
-     * Called when Devin starts. A session that was active when the previous process ended
-     * cannot continue: recording never resumes by itself. Its file is checked like any other,
-     * and the session ends as incomplete, or cancelled when it had no frame, so the tester sees
-     * it and can remove it.
-     *
-     * A session whose video was closed is brought in line with its report: it is completed when
-     * a report describes it, as when the report was written but Devin was stopped before the
-     * session could be marked as ended, and its report is built otherwise.
-     *
-     * What is to be done is decided at once. The files are read and written on another thread,
-     * since Devin calls this on its main thread when it starts; until a recording is closed it
-     * still counts as active, for the moment that takes.
+     * Called when Devin starts. Schedules reconciliation on a background worker and returns
+     * immediately without enumerating storage on the calling (often main) thread. Only sessions
+     * not created or claimed in this process are treated as belonging to an ended process.
      */
     fun recoverInterruptedSessions() {
-        val unfinished = synchronized(lock) {
-            sessions().filter { record ->
-                when {
-                    record.state == SessionState.PENDING_CONSENT -> {
-                        // Android's prompt is gone with the previous process, so no answer can come.
-                        end(record, SessionState.CANCELLED, StopReason.EXPIRED, PROCESS_DEATH_DETAIL)
-                        false
+        storeReader.execute {
+            try {
+                recoverInterruptedSnapshot()
+            } catch (exception: Exception) {
+                Log.e(TAG, "Startup session recovery failed", exception)
+            }
+        }
+    }
+
+    private fun recoverInterruptedSnapshot() {
+        val snapshot = store.loadAll()
+        for (candidate in snapshot) {
+            if (isDeleted(candidate.sessionId)) continue
+            if (candidate.state == SessionState.CANCELLED) continue
+            // A session that is over (e.g. READY needing video revalidation or a missing report) is never
+            // treated as an interrupted live recording, even if this process created it.
+            if (!candidate.isVideoClosed && candidate.state != SessionState.FINALIZING && isLocallyOwned(candidate.sessionId)) continue
+            when {
+                candidate.state == SessionState.PENDING_CONSENT -> {
+                    val cancelled = synchronized(sessionIoLock(candidate.sessionId)) {
+                        if (isDeleted(candidate.sessionId) || isLocallyOwned(candidate.sessionId)) {
+                            false
+                        } else {
+                            val fresh = store.load(candidate.sessionId)
+                            if (fresh != null && fresh.state == SessionState.PENDING_CONSENT && fresh.requestedAtUtcMs == candidate.requestedAtUtcMs) {
+                                end(fresh, SessionState.CANCELLED, StopReason.EXPIRED, PROCESS_DEATH_DETAIL)
+                                true
+                            } else {
+                                false
+                            }
+                        }
                     }
-                    // A cancelled session has nothing left to close or to report on.
-                    record.state != SessionState.CANCELLED -> true
-                    else -> false
+                    if (cancelled) continue
+                }
+                candidate.isVideoClosed -> settleReportOffThisThread(candidate.sessionId)
+                else -> {
+                    if (!isLocallyOwned(candidate.sessionId) && !isDeleted(candidate.sessionId)) {
+                        closeFromSavedUnlessClaimed(candidate.sessionId)
+                    }
                 }
             }
         }
-        unfinished.forEach { record ->
-            if (record.isVideoClosed) {
-                settleReportOffThisThread(record.sessionId)
-            } else {
-                closeFromSaved(record.sessionId, failure = PROCESS_DEATH_DETAIL, reasonIfNeverStopped = StopReason.PROCESS_DEATH)
+    }
+
+    /** Closes an interrupted recording from before this process started, re-checking under its I/O lock that it was not claimed meanwhile. */
+    private fun closeFromSavedUnlessClaimed(sessionId: String) = fileExecutor.execute {
+        synchronized(sessionIoLock(sessionId)) {
+            if (isDeleted(sessionId) || isLocallyOwned(sessionId)) return@execute
+            val record = store.load(sessionId)?.takeIf { it.state.isActive && !it.isVideoClosed } ?: return@execute
+            val result = RecordingResult.savedProgress(record)
+            val readability = readabilityOf(sessionId, result)
+            try {
+                closeVideo(record, result, PROCESS_DEATH_DETAIL, StopReason.PROCESS_DEATH, readability)
+            } catch (exception: Exception) {
+                Log.e(TAG, "The interrupted end of session $sessionId could not be saved", exception)
+                val nowElapsed = SystemClock.elapsedRealtime()
+                synchronized(lock) {
+                    finalizingSinceElapsedMs.putIfAbsent(sessionId, nowElapsed)
+                    unsavedCloses[sessionId] = UnsavedClose(result, PROCESS_DEATH_DETAIL, StopReason.PROCESS_DEATH, readability, System.currentTimeMillis(), nowElapsed)
+                }
+                armStaleCheck()
+                scheduleUnsavedRetry()
             }
         }
     }
@@ -936,58 +1158,79 @@ class SessionController internal constructor(
     }
 
     /**
-     * Ends sessions that cannot move on by themselves, so that they never block the next one:
-     * requests that were never answered, and sessions whose video or report did not complete in time.
+     * Ends sessions that cannot move on by themselves, so that they never block the next one.
+     * Reads and writes run without [lock], serialized per session under its I/O lock.
      */
     private fun expireStaleSessions() {
         val nowElapsed = SystemClock.elapsedRealtime()
         val nowUtc = System.currentTimeMillis()
         val liveRecorderSessionId = recorder?.sessionId
-        loadAllEffectiveLocked().forEach { record ->
-            if (record.state == SessionState.PENDING_CONSENT) {
-                val expired = if (record.consentShownAtUtcMs == null) {
-                    // A shake request must reach the consent screen within its validity window.
-                    val limit = if (record.source == SessionSource.SHAKE) SessionContract.REQUEST_VALIDITY_MS else UNCONSUMED_TIMEOUT_MS
-                    nowElapsed - record.requestedAtElapsedMs > limit
-                } else {
-                    nowUtc - record.consentShownAtUtcMs > CONSENT_ANSWER_TIMEOUT_MS
+        loadAllEffective().forEach { record ->
+            when {
+                record.state == SessionState.PENDING_CONSENT -> {
+                    val expired = if (record.consentShownAtUtcMs == null) {
+                        val limit = if (record.source == SessionSource.SHAKE) SessionContract.REQUEST_VALIDITY_MS else UNCONSUMED_TIMEOUT_MS
+                        nowElapsed - record.requestedAtElapsedMs > limit
+                    } else {
+                        nowUtc - record.consentShownAtUtcMs > CONSENT_ANSWER_TIMEOUT_MS
+                    }
+                    if (expired) {
+                        synchronized(sessionIoLock(record.sessionId)) {
+                            val fresh = readEffectiveRecord(record.sessionId) ?: return@forEach
+                            if (fresh.state == SessionState.PENDING_CONSENT) end(fresh, SessionState.CANCELLED, StopReason.EXPIRED)
+                        }
+                    }
                 }
-                if (expired) end(record, SessionState.CANCELLED, StopReason.EXPIRED)
-            } else if (record.state == SessionState.FINALIZING && (record.isVideoClosed || record.sessionId != liveRecorderSessionId)) {
-                val sinceUtcMs = record.captureStoppedAtUtcMs ?: record.stopRequestedAtUtcMs ?: record.requestedAtUtcMs
-                val sinceElapsedMs = finalizingSinceElapsedMs[record.sessionId]
-                val elapsedTimedOut = sinceElapsedMs != null && nowElapsed - sinceElapsedMs >= FINALIZING_TIMEOUT_MS
-                val wallTimedOut = nowUtc - sinceUtcMs > FINALIZING_TIMEOUT_MS
-                if (!elapsedTimedOut && !wallTimedOut) {
-                    armStaleCheck()
-                    return@forEach
+                record.state == SessionState.FINALIZING && (record.isVideoClosed || record.sessionId != liveRecorderSessionId) -> {
+                    val sinceUtcMs = record.captureStoppedAtUtcMs ?: record.stopRequestedAtUtcMs ?: record.requestedAtUtcMs
+                    val sinceElapsedMs = synchronized(lock) { finalizingSinceElapsedMs[record.sessionId] }
+                    val elapsedTimedOut = sinceElapsedMs != null && nowElapsed - sinceElapsedMs >= FINALIZING_TIMEOUT_MS
+                    val wallTimedOut = nowUtc - sinceUtcMs > FINALIZING_TIMEOUT_MS
+                    if (!elapsedTimedOut && !wallTimedOut) {
+                        armStaleCheck()
+                        return@forEach
+                    }
+                    var timedOutVideoClosed = false
+                    var handled = false
+                    synchronized(sessionIoLock(record.sessionId)) {
+                        val fresh = readEffectiveRecord(record.sessionId)?.takeIf { it.state == SessionState.FINALIZING } ?: return@forEach
+                        synchronized(lock) { finalizingSinceElapsedMs.remove(record.sessionId) }
+                        if (fresh.isVideoClosed) {
+                            val timedOut = fresh.copy(state = SessionState.INCOMPLETE, reportFailure = REPORT_TIMEOUT_DETAIL)
+                            saveOrOverlay(timedOut)
+                            timedOutVideoClosed = true
+                        } else {
+                            closeFromSaved(record.sessionId, failure = RECORDER_TIMEOUT_DETAIL)
+                        }
+                        handled = true
+                    }
+                    if (handled) {
+                        if (timedOutVideoClosed) settleReportOffThisThread(record.sessionId)
+                        notifyChanged()
+                    }
                 }
-                finalizingSinceElapsedMs.remove(record.sessionId)
-                if (record.isVideoClosed) {
-                    // It ends now, so that it cannot block the next session. Its report is still
-                    // made, or reconciled when storage becomes writable again, on another thread.
-                    val timedOut = record.copy(state = SessionState.INCOMPLETE, reportFailure = REPORT_TIMEOUT_DETAIL)
-                    saveOrOverlayLocked(timedOut)
-                    settleReportOffThisThread(record.sessionId)
-                } else {
-                    // The recorder is gone, so nothing will report: the file is closed from what was saved, off this thread.
-                    closeFromSaved(record.sessionId, failure = RECORDER_TIMEOUT_DETAIL)
-                }
-                notifyChanged()
-            } else if (record.state == SessionState.RECORDING && record.sessionId != liveRecorderSessionId) {
-                val pendingClose = unsavedCloses[record.sessionId]
-                if (pendingClose != null &&
-                    (nowElapsed - pendingClose.closedAtElapsedMs >= FINALIZING_TIMEOUT_MS || nowUtc - pendingClose.closedAtUtcMs > FINALIZING_TIMEOUT_MS)
-                ) {
-                    finalizingSinceElapsedMs.remove(record.sessionId)
-                    val timedOut = withUnsavedStop(record).copy(
-                        state = SessionState.INCOMPLETE,
-                        stopReason = record.stopReason ?: pendingClose.reasonIfNeverStopped,
-                        detail = pendingClose.failure ?: record.detail,
-                        reportFailure = REPORT_TIMEOUT_DETAIL,
-                    )
-                    saveOrOverlayLocked(timedOut)
-                    notifyChanged()
+                record.state == SessionState.RECORDING && record.sessionId != liveRecorderSessionId -> {
+                    val pendingClose = synchronized(lock) { unsavedCloses[record.sessionId] }
+                    if (pendingClose != null &&
+                        (nowElapsed - pendingClose.closedAtElapsedMs >= FINALIZING_TIMEOUT_MS || nowUtc - pendingClose.closedAtUtcMs > FINALIZING_TIMEOUT_MS)
+                    ) {
+                        var savedTimeout = false
+                        synchronized(sessionIoLock(record.sessionId)) {
+                            synchronized(lock) { finalizingSinceElapsedMs.remove(record.sessionId) }
+                            val fresh = readEffectiveRecord(record.sessionId) ?: return@forEach
+                            if (fresh.state == SessionState.RECORDING) {
+                                val timedOut = withUnsavedStop(fresh).copy(
+                                    state = SessionState.INCOMPLETE,
+                                    stopReason = fresh.stopReason ?: pendingClose.reasonIfNeverStopped,
+                                    detail = pendingClose.failure ?: fresh.detail,
+                                    reportFailure = REPORT_TIMEOUT_DETAIL,
+                                )
+                                saveOrOverlay(timedOut)
+                                savedTimeout = true
+                            }
+                        }
+                        if (savedTimeout) notifyChanged()
+                    }
                 }
             }
         }
@@ -996,57 +1239,93 @@ class SessionController internal constructor(
     private fun end(record: SessionRecord, state: SessionState, reason: StopReason, detail: String? = null) {
         val ended = record.copy(state = state, stopReason = reason, stopRequestedAtUtcMs = record.stopRequestedAtUtcMs ?: System.currentTimeMillis(), detail = detail ?: record.detail)
         if (state == SessionState.CANCELLED) store.deleteVideo(record.sessionId)
-        unsavedCompletions.remove(record.sessionId)
-        finalizingSinceElapsedMs.remove(record.sessionId)
-        saveOrOverlayLocked(ended)
+        synchronized(lock) {
+            unsavedCompletions.remove(record.sessionId)
+            finalizingSinceElapsedMs.remove(record.sessionId)
+        }
+        saveOrOverlay(ended)
         notifyChanged()
     }
 
-    private fun saveOrOverlayLocked(record: SessionRecord) {
+    /** Saves [record], or keeps it as an in-memory overlay and schedules a coalesced retry on failure. */
+    private fun saveOrOverlay(record: SessionRecord) {
+        if (isDeleted(record.sessionId)) return
         try {
             store.save(record)
-            unsavedTerminalOverlays.remove(record.sessionId)
+            synchronized(lock) { unsavedTerminalOverlays.remove(record.sessionId, record) }
         } catch (exception: Exception) {
             Log.e(TAG, "The state ${record.state} of session ${record.sessionId} could not be saved; keeping in-memory terminal state and retrying", exception)
-            unsavedTerminalOverlays[record.sessionId] = record
+            synchronized(lock) { unsavedTerminalOverlays[record.sessionId] = record }
             scheduleUnsavedRetry()
         }
     }
 
-    private fun effectiveRecordLocked(sessionId: String): SessionRecord? =
-        unsavedTerminalOverlays[sessionId] ?: store.load(sessionId)
+    private fun isDeleted(sessionId: String): Boolean = synchronized(lock) { sessionId in deletedSessionIds }
 
-    private fun loadAllEffectiveLocked(): List<SessionRecord> {
+    private fun isLocallyOwned(sessionId: String): Boolean = synchronized(lock) { sessionId in locallyOwnedSessionIds }
+
+    /** Reads a session without holding [lock] across disk I/O, merging any unsaved terminal overlay. */
+    private fun readEffectiveRecord(sessionId: String): SessionRecord? {
+        synchronized(lock) {
+            if (sessionId in deletedSessionIds) return null
+            unsavedTerminalOverlays[sessionId]?.let { return it }
+        }
+        val disk = store.load(sessionId)
+        return synchronized(lock) {
+            if (sessionId in deletedSessionIds) null else unsavedTerminalOverlays[sessionId] ?: disk
+        }
+    }
+
+    private fun mergeEffectiveLocked(disk: List<SessionRecord>): List<SessionRecord> {
         val byId = LinkedHashMap<String, SessionRecord>()
-        store.loadAll().forEach { byId[it.sessionId] = unsavedTerminalOverlays[it.sessionId] ?: it }
-        unsavedTerminalOverlays.forEach { (id, overlay) -> byId.putIfAbsent(id, overlay) }
+        disk.forEach { record ->
+            if (record.sessionId !in deletedSessionIds) {
+                byId[record.sessionId] = unsavedTerminalOverlays[record.sessionId] ?: record
+            }
+        }
+        unsavedTerminalOverlays.forEach { (id, overlay) ->
+            if (id !in deletedSessionIds) byId.putIfAbsent(id, overlay)
+        }
         return byId.values.sortedByDescending { it.requestedAtUtcMs }
+    }
+
+    private fun loadAllEffective(): List<SessionRecord> {
+        val disk = store.loadAll()
+        return synchronized(lock) { mergeEffectiveLocked(disk) }
     }
 
     // --- Reading and managing, for Devin's screens. ---
 
-    fun sessions(): List<SessionRecord> = synchronized(lock) { loadAllEffectiveLocked() }
+    fun sessions(): List<SessionRecord> = loadAllEffective()
 
-    fun session(sessionId: String): SessionRecord? = synchronized(lock) { effectiveRecordLocked(sessionId) }
+    fun session(sessionId: String): SessionRecord? = readEffectiveRecord(sessionId)
 
     /** The one session that is waiting for consent, recording or finalizing. */
     fun activeSession(): SessionRecord? = sessions().firstOrNull { it.state.isActive }
 
     /** Deletes a session and its files. An active session is not deleted: returns `false`. */
-    fun delete(sessionId: String): Boolean = synchronized(lock) {
-        if (loadAllEffectiveLocked().any { it.sessionId == sessionId && it.state.isActive }) return false
-        store.delete(sessionId)
-        unsavedStops.remove(sessionId)
-        unsavedCloses.remove(sessionId)
-        unsavedCompletions.remove(sessionId)
-        unsavedTerminalOverlays.remove(sessionId)
-        finalizingSinceElapsedMs.remove(sessionId)
+    fun delete(sessionId: String): Boolean {
+        synchronized(sessionIoLock(sessionId)) {
+            if (readEffectiveRecord(sessionId)?.state?.isActive == true) return false
+            // Mark deleted before touching disk so a late startup/report worker never writes it back.
+            synchronized(lock) {
+                deletedSessionIds.add(sessionId)
+                locallyOwnedSessionIds.remove(sessionId)
+                unsavedStops.remove(sessionId)
+                unsavedCloses.remove(sessionId)
+                unsavedCompletions.remove(sessionId)
+                unsavedTerminalOverlays.remove(sessionId)
+                finalizingSinceElapsedMs.remove(sessionId)
+                notifiedReportSessions.remove(sessionId)
+            }
+            store.delete(sessionId)
+        }
         // The copies that were handed to other apps go too.
         reportBuilder.deleteSharedCopy(sessionId)
         app.tmpFileForCache(SHARED_VIDEO_PREFIX + sessionId + ".mp4").delete()
         notifications.cancelReport()
         notifyChanged()
-        true
+        return true
     }
 
     // --- The report, for Devin's screen. ---
@@ -1056,16 +1335,13 @@ class SessionController internal constructor(
 
     /**
      * Whether the files a tester would share are all on disk: the report, the HAR and, when the
-     * session has a video, the video. Only an ended session has them. Whether they can be read is
-     * checked when the session is shared. Looks at the file system, so call off the main thread.
+     * session has a video, a readable video matching its closed size. Call off the main thread.
      */
     fun canShare(record: SessionRecord): Boolean = reportBuilder.hasFilesOf(record)
 
     /**
      * Builds the missing report of a session that ended without one, because its build failed or
-     * it ended while an earlier Devin was installed. This is an explicit request from Devin's
-     * screen: the report of a session is otherwise built once, after the capture stopped and
-     * the late lines had time to arrive, and never before that. Returns at once.
+     * it ended while an earlier Devin was installed. Returns at once.
      */
     fun buildReport(sessionId: String) {
         val record = session(sessionId) ?: return
@@ -1074,13 +1350,14 @@ class SessionController internal constructor(
     }
 
     /**
-     * One ZIP with the report, the HAR and the video of [record], in Devin's cache folder. The
-     * files are checked first, so that a session is never shared without its report, its HAR or
-     * its video. Call off the main thread.
+     * One ZIP with the report, the HAR and the video of [record], in Devin's cache folder. Before
+     * packaging, a stored video that is missing, truncated or unreadable is reconciled into a
+     * persisted `INCOMPLETE` record with a matching `INCOMPLETE` report, so a broken `READY` ZIP
+     * is never handed out. Call off the main thread.
      *
      * @throws SessionExportException when the session cannot be shared; the message says which file is missing
      */
-    fun sharePackage(record: SessionRecord): File = reportBuilder.export(record.sessionId)
+    fun sharePackage(record: SessionRecord): File = reportBuilder.export(record.sessionId, reconcileVideo = true)
 
     /** Shows, updates or removes Devin's "Record session" notification to match the settings. */
     fun updateStartNotification() {
@@ -1115,20 +1392,20 @@ class SessionController internal constructor(
      * measured. The first frame is saved at once: it opens the report window, and the requests
      * of the app that are in progress at that moment are noted next to it.
      */
-    fun saveProgress(record: SessionRecord) = synchronized(lock) {
-        val current = store.load(record.sessionId)
-        if (current?.state != SessionState.RECORDING) return
-        try {
-            store.save(record)
-        } catch (exception: Exception) {
-            // The frames are counted in the recorder until they can be saved: a store that cannot
-            // be written must not stop the recording.
-            Log.w(TAG, "The progress of session ${record.sessionId} could not be saved", exception)
-            return
+    fun saveProgress(record: SessionRecord) {
+        if (isDeleted(record.sessionId)) return
+        val snapshotFirstFrame = synchronized(sessionIoLock(record.sessionId)) {
+            val current = store.load(record.sessionId)
+            if (current?.state != SessionState.RECORDING) return
+            try {
+                store.save(record)
+                record.firstFrameUtcMs != null && current.firstFrameUtcMs == null
+            } catch (exception: Exception) {
+                Log.w(TAG, "The progress of session ${record.sessionId} could not be saved", exception)
+                return
+            }
         }
-        // The first frame opens the report window. The requests of the app that are open at that
-        // moment are noted once, with it.
-        if (record.firstFrameUtcMs != null && current.firstFrameUtcMs == null) reportBuilder.snapshotLater(record)
+        if (snapshotFirstFrame) reportBuilder.snapshotLater(record)
     }
 
     private fun notifyChanged() {

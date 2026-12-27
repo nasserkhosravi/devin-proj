@@ -83,7 +83,7 @@ class SessionCompletionTest {
         controller = SessionController(
             app,
             callerResolver = MappedCallers(app, CLIENT_UID to CLIENT),
-            videoValidator = { true },
+            videoValidator = { _, _, _ -> true },
             reportDelayMs = reportDelayMs,
             reportLogSource = source,
             store = store,
@@ -300,7 +300,7 @@ class SessionCompletionTest {
             .copy(reportFailure = "The report could not be built: database is locked")
         listOf(waiting, failed).forEach { session ->
             store.save(session)
-            store.videoFile(session.sessionId).writeBytes(ByteArray(64))
+            store.videoFile(session.sessionId).writeBytes(ByteArray(session.videoSizeBytes.toInt()))
         }
 
         newController()
@@ -350,7 +350,7 @@ class SessionCompletionTest {
         newController()
         controller.recoverInterruptedSessions()
 
-        val cancelled = controller.session(sessionId)!!
+        val cancelled = await { controller.session(sessionId)?.takeIf { it.state == SessionState.CANCELLED } }
         assertEquals(SessionState.CANCELLED, cancelled.state)
         assertEquals(StopReason.EXPIRED, cancelled.stopReason)
         assertFalse(store.reportFile(sessionId).exists())
@@ -363,7 +363,7 @@ class SessionCompletionTest {
         // Devin was stopped while this report was being made, more than a minute ago.
         val stuck = recorded(sessionId = "session-stuck", captureStoppedAtUtcMs = System.currentTimeMillis() - 120_000L)
         store.save(stuck)
-        store.videoFile(stuck.sessionId).writeBytes(ByteArray(64))
+        store.videoFile(stuck.sessionId).writeBytes(ByteArray(stuck.videoSizeBytes.toInt()))
         val release = CountDownLatch(1)
         source.heldBy = release
 
@@ -372,8 +372,10 @@ class SessionCompletionTest {
         await { source.asks.takeIf { it.isNotEmpty() } }
 
         // The session that blocks new ones for too long is ended, and says why it has no report.
+        // Advancing the main looper past FINALIZING_TIMEOUT_MS runs staleCheckRunnable off-lock.
+        shadowOf(Looper.getMainLooper()).idleFor(java.time.Duration.ofSeconds(70))
+        val endedEarly = await { controller.session(stuck.sessionId)?.takeIf { it.state.isOver } }
         val next = controller.startFromDevin(CLIENT)
-        val endedEarly = controller.session(stuck.sessionId)!!
         assertEquals(SessionState.INCOMPLETE, endedEarly.state)
         assertEquals("The report was not completed in time.", endedEarly.reportFailure)
         assertNotNull("A new session was blocked", next)
@@ -738,7 +740,7 @@ class SessionCompletionTest {
             app,
             callerResolver = MappedCallers(app, CLIENT_UID to CLIENT),
             // Checking the file takes as long as the test holds it, as a slow storage would.
-            videoValidator = { checking.countDown(); release.await(5, TimeUnit.SECONDS); true },
+            videoValidator = { _, _, _ -> checking.countDown(); release.await(5, TimeUnit.SECONDS); true },
             reportDelayMs = 0L,
             reportLogSource = source,
         )
@@ -1137,7 +1139,7 @@ class SessionCompletionTest {
         controller = SessionController(
             app,
             callerResolver = MappedCallers(app, CLIENT_UID to CLIENT),
-            videoValidator = { file -> file.isFile && file.readBytes().decodeToString().startsWith(playablePrefix) },
+            videoValidator = { file, _, _ -> file.isFile && file.readBytes().decodeToString().startsWith(playablePrefix) },
             reportDelayMs = 0L,
             reportLogSource = source,
             store = store,
@@ -1149,24 +1151,41 @@ class SessionCompletionTest {
         controller.onRecordingFinished(sessionId, frames(120), failure = null)
         val ready = ended(sessionId)
 
-        // 1. Export rejects a truncated nonempty MP4 when the session claims a playable video.
+        // 1. Export immediately reconciles a truncated nonempty MP4: it never packages the broken video,
+        //    persists INCOMPLETE with a reason, and exports a valid INCOMPLETE ZIP with report + HAR only.
         controller.videoFile(sessionId).writeText("TRUNCATED_NONEMPTY_MP4")
-        val exportFailure = try {
-            controller.sharePackage(ready)
-            null
-        } catch (exception: SessionExportException) {
-            exception
+        ZipFile(controller.sharePackage(ready)).use { zip ->
+            assertEquals(setOf("network.har", "report.json"), zip.entries().asSequence().map { it.name }.toSet())
+            val reportInZip = JSONObject(zip.getInputStream(zip.getEntry("report.json")).readBytes().toString(Charsets.UTF_8))
+            assertEquals(SessionState.INCOMPLETE.name, reportInZip.getJSONObject("session").getString("state"))
+            assertTrue(reportInZip.getJSONObject("files").isNull("video"))
         }
-        assertNotNull("Export accepted a truncated nonempty MP4", exportFailure)
-        assertTrue(exportFailure!!.message!!, exportFailure.message!!.contains("screen.mp4"))
+        val persistedAfterExport = store.load(sessionId)!!
+        assertEquals(SessionState.INCOMPLETE, persistedAfterExport.state)
+        assertEquals(0L, persistedAfterExport.videoSizeBytes)
+        assertTrue(persistedAfterExport.detail.orEmpty().contains("could not be read"))
 
-        // 2. Startup recovery revalidates screen.mp4 even when videoClosed was already saved as true,
-        //    removing the corrupt MP4 and settling the session as INCOMPLETE instead of READY.
-        store.save(ready.copy(state = SessionState.FINALIZING))
+        // 2. Startup recovery also revalidates screen.mp4 of a persisted READY record (even across a fresh restart),
+        //    removing a corrupt MP4 and settling the session as INCOMPLETE instead of READY.
+        val secondStart = controller.startFromRequest(SessionRequestFixture.request(requestId = "req-truncated-part-2"), CLIENT_UID)
+        assertEquals(SessionContract.STATUS_OK, secondStart.getString(KEY_STATUS))
+        val brokenReadyId = secondStart.getString(KEY_SESSION_ID)!!
+        controller.onConsentGranted(controller.takeForConsent(requestId = null, sessionId = brokenReadyId)!!.sessionId)
+        recorder = FakeRecorder(brokenReadyId)
+        controller.onRecorderAttached(recorder)
+        controller.videoFile(brokenReadyId).writeText("$playablePrefix:more-frame-bytes")
+        controller.requestStop(brokenReadyId, StopReason.USER)
+        controller.onRecordingFinished(brokenReadyId, frames(120), failure = null)
+        val secondReady = ended(brokenReadyId)
+        assertEquals(SessionState.READY, secondReady.state)
+        // Overwrite with same length or truncated non-playable bytes while still claiming READY.
+        controller.videoFile(brokenReadyId).writeText("TRUNCATED_NONEMPTY_MP4")
+        store.save(secondReady)
+
         controller = SessionController(
             app,
             callerResolver = MappedCallers(app, CLIENT_UID to CLIENT),
-            videoValidator = { file -> file.isFile && file.readBytes().decodeToString().startsWith(playablePrefix) },
+            videoValidator = { file, _, _ -> file.isFile && file.readBytes().decodeToString().startsWith(playablePrefix) },
             reportDelayMs = 0L,
             reportLogSource = source,
             store = store,
@@ -1174,11 +1193,16 @@ class SessionCompletionTest {
         )
         controller.recoverInterruptedSessions()
 
-        val recovered = ended(sessionId)
+        val recovered = await { store.load(brokenReadyId)?.takeIf { it.state == SessionState.INCOMPLETE } }
         assertEquals("Recovery marked a truncated nonempty MP4 session as READY", SessionState.INCOMPLETE, recovered.state)
-        assertFalse("Corrupt MP4 was kept on disk after recovery", controller.videoFile(sessionId).exists())
+        assertFalse("Corrupt MP4 was kept on disk after recovery", controller.videoFile(brokenReadyId).exists())
         assertTrue(recovered.detail.orEmpty().contains("could not be read"))
-        val rebuiltReport = JSONObject(store.reportFile(sessionId).readText())
+        await {
+            store.reportFile(brokenReadyId).takeIf {
+                it.isFile && JSONObject(it.readText()).getJSONObject("session").getString("state") == SessionState.INCOMPLETE.name
+            }
+        }
+        val rebuiltReport = JSONObject(store.reportFile(brokenReadyId).readText())
         assertEquals(SessionState.INCOMPLETE.name, rebuiltReport.getJSONObject("session").getString("state"))
         assertTrue(rebuiltReport.getJSONObject("files").isNull("video"))
     }
@@ -1211,7 +1235,7 @@ class SessionCompletionTest {
         controller = SessionController(
             app,
             callerResolver = MappedCallers(app, CLIENT_UID to CLIENT),
-            videoValidator = {
+            videoValidator = { _, _, _ ->
                 if (blockValidation.get()) {
                     validating.countDown()
                     releaseValidation.await(5, TimeUnit.SECONDS)
@@ -1228,8 +1252,8 @@ class SessionCompletionTest {
         stopByTester(sessionId)
         val firstReady = ended(sessionId)
 
-        // Put session back into FINALIZING and trigger recovery while companion video validation is held slow.
-        store.save(firstReady.copy(state = SessionState.FINALIZING))
+        // Keep session READY and trigger restart recovery while companion video validation is held slow.
+        store.save(firstReady)
         blockValidation.set(true)
         controller.recoverInterruptedSessions()
         assertTrue("Companion validation did not start", validating.await(5, TimeUnit.SECONDS))

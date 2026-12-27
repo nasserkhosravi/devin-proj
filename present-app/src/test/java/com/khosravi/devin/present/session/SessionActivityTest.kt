@@ -52,6 +52,14 @@ class SessionActivityTest {
         ControllableMediaExtractorShadow.tracks = listOf(
             MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, 720, 1280),
         )
+        // A readable clip with `frameCount` samples (matching `recorded()`), then clean end of stream.
+        var sampleIndex = 0
+        ControllableMediaExtractorShadow.sampleTimeSupplier = { (sampleIndex * 33_333L).coerceAtMost(10_000_000L) }
+        ControllableMediaExtractorShadow.advanceBehavior = {
+            sampleIndex++
+            sampleIndex < 300
+        }
+        ControllableMediaExtractorShadow.stalledTimeUs = null
         store = SessionStore(app.filesDir.resolve("sessions"))
         controller = SessionController.get(app)
     }
@@ -83,7 +91,7 @@ class SessionActivityTest {
         val session = recorded(sessionId = "session-incomplete", state = SessionState.INCOMPLETE)
             .copy(reportFailure = "The report could not be built: database is locked")
         store.save(session)
-        store.videoFile(session.sessionId).writeBytes(ByteArray(64))
+        store.videoFile(session.sessionId).writeBytes(ByteArray(session.videoSizeBytes.toInt()))
         return session
     }
 

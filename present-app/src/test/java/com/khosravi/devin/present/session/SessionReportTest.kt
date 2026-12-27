@@ -57,7 +57,7 @@ class SessionReportTest {
             { built += it },
             { _, error -> failures += error },
             source,
-            videoValidator = { it.isFile && it.length() > 0L },
+            videoValidator = { file, _, _ -> file.isFile && file.length() > 0L },
         )
     }
 
@@ -371,7 +371,7 @@ class SessionReportTest {
         val session = recorded(state = SessionState.READY)
         builder.build(session)
         store.save(session)
-        store.videoFile(ID).writeBytes(ByteArray(64))
+        store.videoFile(ID).writeBytes(ByteArray(4096))
         store.startSnapshotFile(ID).writeText("{}")
         assertEquals(
             setOf("session.json", "screen.mp4", "report.json", "network.har", "pending_at_start.json"),

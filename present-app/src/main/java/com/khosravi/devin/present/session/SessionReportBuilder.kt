@@ -318,7 +318,9 @@ internal class SessionReportBuilder(
     private val onBuilt: (String) -> Unit,
     private val onFailed: (String, String) -> Unit,
     private val logSource: SessionLogSource = StoreLogSource(context),
-    private val videoValidator: (File) -> Boolean = VideoValidation::hasVideoTrack,
+    private val videoValidator: (File, Long, Int) -> Boolean = VideoValidation::hasVideoTrack,
+    /** Clears in-memory unsaved completion markers once a degraded `INCOMPLETE` record is saved to disk. */
+    private val onVideoReconciled: ((String) -> Unit)? = null,
 ) {
 
     private val sessionLocks = ConcurrentHashMap<String, Any>()
@@ -395,7 +397,7 @@ internal class SessionReportBuilder(
      * off the main thread.
      */
     fun build(record: SessionRecord): JSONObject = synchronized(lockFor(record.sessionId)) {
-        val ended = record.asEnded()
+        val ended = if (record.state == SessionState.INCOMPLETE && record.reportFailure == null) record else record.asEnded()
         val selection = select(ended)
         val har = buildHar(selection).toString(2)
         val harSha256 = sha256Hex(har.toByteArray(Charsets.UTF_8))
@@ -419,12 +421,40 @@ internal class SessionReportBuilder(
      *
      * @throws SessionExportException when the session cannot be shared; the message says which file is missing or invalid
      */
-    fun export(sessionId: String): File {
+    fun export(sessionId: String): File = export(sessionId, reconcileVideo = false)
+
+    /**
+     * Exports [sessionId], optionally reconciling a broken stored video into a persisted `INCOMPLETE`
+     * session with a rebuilt `INCOMPLETE` report (and never a `screen.mp4` entry) before packaging.
+     */
+    fun export(sessionId: String, reconcileVideo: Boolean): File = synchronized(lockFor(sessionId)) {
         var stored = store.load(sessionId) ?: throw SessionExportException("The session is no longer stored.")
         if (stored.state == SessionState.CANCELLED) throw SessionExportException("The session has not ended.")
         if (!stored.isVideoClosed) throw SessionExportException("The video of the session was not closed.")
+        if (reconcileVideo && expectsVideo(stored) && !isVideoUsable(stored)) {
+            try {
+                store.deleteVideo(sessionId)
+            } catch (exception: Exception) {
+                Log.w(TAG, "Could not remove the unreadable video of session $sessionId", exception)
+            }
+            val degraded = degradedVideoRecord(stored)
+            try {
+                store.save(degraded)
+            } catch (exception: Exception) {
+                throw SessionExportException("The session state could not be saved without its unreadable $VIDEO_FILE: ${exception.message}")
+            }
+            onVideoReconciled?.invoke(sessionId)
+            try {
+                build(degraded)
+            } catch (exception: Exception) {
+                Log.e(TAG, "The INCOMPLETE report of session $sessionId could not be rebuilt without its video", exception)
+                throw SessionExportException("$REPORT_FILE could not be updated to INCOMPLETE after $VIDEO_FILE failed: ${exception.message}")
+            }
+            onBuilt(sessionId)
+            stored = store.load(sessionId) ?: throw SessionExportException("The session is no longer stored.")
+        }
         if (stored.waitsOnlyForReport) {
-            if (hasValidArtifacts(stored, expectedState = stored.asEnded().state) || alignReportWith(stored)) {
+            if (hasValidArtifacts(stored, expectedState = expectedExportStateOf(stored)) || alignReportWith(stored)) {
                 onBuilt(sessionId)
             } else if (stored.state.isOver) {
                 try {
@@ -464,6 +494,27 @@ internal class SessionReportBuilder(
     private fun expectedExportStateOf(record: SessionRecord): SessionState =
         if (record.state == SessionState.INCOMPLETE) SessionState.INCOMPLETE else record.asEnded().state
 
+    /** Expected terminal state after report publication/reconciliation for a session whose video is closed. */
+    fun targetEndedStateOf(record: SessionRecord): SessionState = expectedExportStateOf(record)
+
+    private fun expectsVideo(record: SessionRecord): Boolean =
+        record.frameCount > 0 && (record.videoSizeBytes > 0L || record.hasVideo)
+
+    private fun isVideoUsable(record: SessionRecord): Boolean {
+        val videoFile = store.videoFile(record.sessionId)
+        val length = videoFile.takeIf { it.isFile }?.length() ?: 0L
+        if (length == 0L) return false
+        if (record.videoSizeBytes > 0L && length != record.videoSizeBytes) return false
+        return runCatching { videoValidator(videoFile, record.videoSizeBytes, record.frameCount) }.getOrDefault(false)
+    }
+
+    private fun degradedVideoRecord(record: SessionRecord): SessionRecord = record.copy(
+        state = SessionState.INCOMPLETE,
+        videoSizeBytes = 0L,
+        detail = record.detail ?: VIDEO_UNREADABLE_DETAIL,
+        reportFailure = null,
+    )
+
     /**
      * Brings a legacy `FINALIZING` report that is on disk in line with [record], without reading
      * the client's log again, provided its companion HAR and video files already match [record].
@@ -502,6 +553,7 @@ internal class SessionReportBuilder(
             return false
         }
         val sessionId = record.sessionId
+        if (expectsVideo(record) && !isVideoUsable(record)) return false
         val video = store.videoFile(sessionId)
         return store.reportFile(sessionId).isFile && store.harFile(sessionId).isFile &&
             (!record.hasVideo || video.isFile && video.length() > 0L)
@@ -630,11 +682,10 @@ internal class SessionReportBuilder(
         if (harCheck !is ArtifactValidation.Valid) return harCheck
 
         if (expectedHasVideo) {
-            val videoFile = store.videoFile(sessionId)
-            val videoPresent = videoFile.isFile && videoFile.length() > 0L
-            if (!videoPresent) return ArtifactValidation.Invalid("$VIDEO_FILE is missing.")
-            val videoReadable = runCatching { videoValidator(videoFile) }.getOrDefault(false)
-            if (!videoReadable) return ArtifactValidation.Invalid("$VIDEO_FILE cannot be read.")
+            if (!isVideoUsable(record)) {
+                val present = store.videoFile(sessionId).let { it.isFile && it.length() > 0L }
+                return ArtifactValidation.Invalid(if (present) "$VIDEO_FILE cannot be read." else "$VIDEO_FILE is missing.")
+            }
         }
         return ArtifactValidation.Valid
     }
@@ -1386,6 +1437,7 @@ internal class SessionReportBuilder(
         private const val END_TOLERANCE_MS = 500L
 
         private const val VIDEO_FILE = "screen.mp4"
+        private const val VIDEO_UNREADABLE_DETAIL = "The video file could not be read, so it was removed. The report covers the log lines of the recording."
         private const val HAR_FILE = "network.har"
         private const val REPORT_FILE = "report.json"
         private val ZIP_CONTENT = setOf(HAR_FILE, REPORT_FILE)
