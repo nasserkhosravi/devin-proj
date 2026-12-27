@@ -7,6 +7,10 @@
     <!-- QA session recording: the foreground service that captures the screen. -->
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION" />
+    <!-- Legacy home-screen pin requests (API 24-25); API 26+ pinned shortcuts need no permission. -->
+    <uses-permission
+        android:name="com.android.launcher.permission.INSTALL_SHORTCUT"
+        android:maxSdkVersion="25" />
 
     <!-- Makes client apps visible to PackageManager, so the client list can show their name and icon. -->
     <queries>
