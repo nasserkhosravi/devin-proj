@@ -2,28 +2,40 @@ package com.khosravi.devin.present.session
 
 import android.media.MediaExtractor
 import android.media.MediaFormat
+import android.os.SystemClock
 import android.util.Log
 import java.io.File
 import java.nio.ByteBuffer
 
 /**
- * Says whether a finished recording can be read as a video. A file counts as playable when
- * Android can open it, finds a video track in it, and can read a first sample of that track.
- * A file whose index was never written, because the recorder was stopped before it could close
- * the file, has no track to find; one that was closed before any frame was written has a track
- * without a sample.
+ * Whether a video file Devin wrote can actually be read by Android, not merely opened.
+ *
+ * `MediaExtractor.setDataSource` succeeds on a file whose MP4 header is intact even when the
+ * frames after the header are truncated or unreadable. A non-empty file whose first video track
+ * cannot give up a readable sample must never be reported as playable.
  */
 internal object VideoValidation {
 
-    /** Size of the buffer a frame is read into, when the track does not say how large its frames are. */
-    private const val DEFAULT_SAMPLE_BUFFER_BYTES = 4 * 1024 * 1024
+    /**
+     * Checks that [file] holds a readable video track and, when known, matches the finalized
+     * [expectedSizeBytes] byte count and [expectedFrameCount] frame count recorded when the video
+     * was closed. A non-positive [expectedSizeBytes] or [expectedFrameCount] marks a legacy
+     * record whose value is not known and skips that comparison.
+     *
+     * Every readable sample on the video track is walked through to clean EOF: a reader exception
+     * on a later sample, an early end of samples, or an `advance()` that stops without reaching
+     * end-of-stream is rejected. One reusable buffer bounded by [MAX_SAMPLE_BUFFER_BYTES] keeps
+     * memory bounded; call off the UI thread, as a long video takes time to read.
+     *
+     * Limits: this validates the container's readable sample sequence and byte count, not a full
+     * H.264 decode or a cryptographic hash. Two files of the exact same length whose later sample
+     * bytes were overwritten without upsetting the reader can only be told apart by a checksum or decode.
+     */
+    fun hasVideoTrack(file: File, expectedSizeBytes: Long = 0L, expectedFrameCount: Int = 0): Boolean {
+        if (!file.isFile) return false
+        val length = file.length()
+        if (length == 0L) return false
 
-    /** The most that is read into, whatever the track says of its frames. */
-    private const val MAX_SAMPLE_BUFFER_BYTES = 16 * 1024 * 1024
-
-    /** Whether [file] holds a video track with a frame that Android can read. */
-    fun hasVideoTrack(file: File): Boolean {
-        if (!file.isFile || file.length() == 0L) return false
         val extractor = MediaExtractor()
         return try {
             extractor.setDataSource(file.path)
@@ -31,47 +43,90 @@ internal object VideoValidation {
                 extractor.getTrackFormat(candidate).getString(MediaFormat.KEY_MIME)?.startsWith("video/") == true
             } ?: return false
             extractor.selectTrack(track)
-            hasSample(extractor, extractor.getTrackFormat(track))
+            val sizeMatches = expectedSizeBytes <= 0L || length == expectedSizeBytes
+            hasAllReadableSamples(extractor, extractor.getTrackFormat(track), expectedFrameCount, sizeMatches)
         } catch (exception: Exception) {
+            Log.w(TAG, "Video track check failed for ${file.path}: ${exception.javaClass.simpleName}", exception)
             false
         } finally {
             runCatching { extractor.release() }
         }
     }
 
-    /**
-     * Whether a non-empty sample of the selected track can be read. A track without a sample,
-     * or one whose first sample is truncated or throws while being read, is rejected so that
-     * an unplayable file is never marked ready or exported.
-     *
-     * When the track omitted [MediaFormat.KEY_MAX_INPUT_SIZE] and a large keyframe exceeds the
-     * default buffer, one retry is made at [MAX_SAMPLE_BUFFER_BYTES].
-     */
-    private fun hasSample(extractor: MediaExtractor, format: MediaFormat): Boolean {
-        val largestSample = if (format.containsKey(MediaFormat.KEY_MAX_INPUT_SIZE)) format.getInteger(MediaFormat.KEY_MAX_INPUT_SIZE) else 0
-        val initialBufferBytes = largestSample.takeIf { it > 0 }?.coerceAtMost(MAX_SAMPLE_BUFFER_BYTES) ?: DEFAULT_SAMPLE_BUFFER_BYTES
-        return try {
-            readFirstSample(extractor, initialBufferBytes)
-        } catch (exception: IllegalArgumentException) {
-            if (initialBufferBytes >= MAX_SAMPLE_BUFFER_BYTES) {
-                Log.w("VideoValidation", "A frame of the video could not be read within the maximum sample buffer", exception)
-                false
+    private fun hasAllReadableSamples(
+        extractor: MediaExtractor,
+        format: MediaFormat,
+        expectedFrameCount: Int,
+        sizeMatches: Boolean = true,
+    ): Boolean {
+        val declaredMaxInput = try {
+            if (format.containsKey(MediaFormat.KEY_MAX_INPUT_SIZE)) {
+                format.getInteger(MediaFormat.KEY_MAX_INPUT_SIZE)
             } else {
-                try {
-                    readFirstSample(extractor, MAX_SAMPLE_BUFFER_BYTES)
-                } catch (retryException: Exception) {
-                    Log.w("VideoValidation", "A frame of the video could not be read on retry", retryException)
-                    false
-                }
+                DEFAULT_SAMPLE_BUFFER_BYTES
             }
         } catch (exception: Exception) {
-            Log.w("VideoValidation", "A frame of the video could not be read", exception)
-            false
+            DEFAULT_SAMPLE_BUFFER_BYTES
+        }
+        var bufferCapacity = declaredMaxInput.coerceIn(MIN_SAMPLE_BUFFER_BYTES, MAX_SAMPLE_BUFFER_BYTES)
+        var buffer = ByteBuffer.allocate(bufferCapacity)
+        val deadlineMs = SystemClock.elapsedRealtime() + MAX_VALIDATION_WALL_MS
+        var samplesRead = 0
+        var retriedWithMaxBuffer = false
+
+        while (true) {
+            if (SystemClock.elapsedRealtime() > deadlineMs) return false
+            val sampleSize = try {
+                buffer.clear()
+                extractor.readSampleData(buffer, 0)
+            } catch (exception: IllegalArgumentException) {
+                // A single sample larger than the default buffer: retry once with the maximum bounded buffer.
+                if (retriedWithMaxBuffer || bufferCapacity >= MAX_SAMPLE_BUFFER_BYTES) return false
+                retriedWithMaxBuffer = true
+                bufferCapacity = MAX_SAMPLE_BUFFER_BYTES
+                buffer = ByteBuffer.allocate(bufferCapacity)
+                try {
+                    buffer.clear()
+                    extractor.readSampleData(buffer, 0)
+                } catch (second: Exception) {
+                    return false
+                }
+            } catch (exception: Exception) {
+                // A later sample that cannot be read means the video is not playable in full.
+                return false
+            }
+            // readSampleData returns -1 (or 0) when there is no readable sample at the current position.
+            if (sampleSize <= 0) return false
+            if (extractor.sampleTime < 0L) return false
+            samplesRead++
+
+            val advanced = try {
+                extractor.advance()
+            } catch (exception: Exception) {
+                return false
+            }
+            if (!advanced) {
+                // Clean EOF reports no further sample time; a stalled extractor with a non-negative
+                // timestamp has stopped prematurely rather than reaching the end of the track.
+                val endTime = try {
+                    extractor.sampleTime
+                } catch (exception: Exception) {
+                    return false
+                }
+                if (endTime >= 0L) return false
+                if (!sizeMatches) return false
+                if (expectedFrameCount > 0 && samplesRead < expectedFrameCount) return false
+                return true
+            }
+            if (extractor.sampleTime < 0L) return false
+            if (samplesRead > MAX_SAMPLE_COUNT) return false
         }
     }
 
-    private fun readFirstSample(extractor: MediaExtractor, bufferBytes: Int): Boolean {
-        val buffer = ByteBuffer.allocateDirect(bufferBytes)
-        return extractor.readSampleData(buffer, 0) > 0 && extractor.sampleTime >= 0L
-    }
+    private const val TAG = "VideoValidation"
+    private const val DEFAULT_SAMPLE_BUFFER_BYTES = 4 * 1024 * 1024
+    private const val MIN_SAMPLE_BUFFER_BYTES = 64 * 1024
+    private const val MAX_SAMPLE_BUFFER_BYTES = 16 * 1024 * 1024
+    private const val MAX_VALIDATION_WALL_MS = 15_000L
+    private const val MAX_SAMPLE_COUNT = 1_000_000
 }
