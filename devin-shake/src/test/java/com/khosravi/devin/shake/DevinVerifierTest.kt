@@ -91,6 +91,36 @@ class DevinVerifierTest {
         addConsentScreen()
 
         assertNull(verifier.unavailableReason())
+        assertNull(verifier.unavailableForSessionCall())
+    }
+
+    @Test
+    fun `session provider calls stay allowed when only the consent screen is missing or closed`() {
+        installDevin()
+        shadowOf(app.packageManager).addOrUpdateProvider(FakeDevinProvider.providerInfo(SessionContract.DEVIN_PACKAGE))
+
+        // No consent screen at all: launch is blocked, provider state/cancel calls remain allowed.
+        assertEquals(DevinShakeEvent.REASON_DEVIN_OUTDATED, verifier.unavailableReason())
+        assertNull(verifier.unavailableForSessionCall())
+
+        addConsentScreen { enabled = false }
+        assertEquals(DevinShakeEvent.REASON_DEVIN_OUTDATED, verifier.unavailableReason())
+        assertNull(verifier.unavailableForSessionCall())
+
+        addConsentScreen { exported = false }
+        assertEquals(DevinShakeEvent.REASON_DEVIN_OUTDATED, verifier.unavailableReason())
+        assertNull(verifier.unavailableForSessionCall())
+    }
+
+    @Test
+    fun `session provider calls report missing Devin or missing provider`() {
+        assertEquals(DevinShakeEvent.REASON_DEVIN_NOT_INSTALLED, verifier.unavailableForSessionCall())
+
+        installDevin()
+        assertEquals(DevinShakeEvent.REASON_DEVIN_OUTDATED, verifier.unavailableForSessionCall())
+
+        shadowOf(app.packageManager).addOrUpdateProvider(FakeDevinProvider.providerInfo("com.example.other"))
+        assertEquals(DevinShakeEvent.REASON_DEVIN_OUTDATED, verifier.unavailableForSessionCall())
     }
 
     private fun installDevin() {

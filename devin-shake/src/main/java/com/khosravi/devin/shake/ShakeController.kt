@@ -228,8 +228,8 @@ internal class ShakeController(
     /** Asks Devin about the last started session. Re-arms once Devin reports it is over. */
     private fun sync() {
         val requestId = followedRequestId ?: return
-        verifier.unavailableReason()?.let { reason ->
-            // Devin was removed or replaced while the session was followed.
+        verifier.unavailableForSessionCall()?.let { reason ->
+            // Devin was removed or replaced by a build without the session provider while followed.
             followedRequestId = null
             fail(reason)
             return
@@ -307,7 +307,7 @@ internal class ShakeController(
 
     /** Tells Devin to drop [requestId]. Fails silently: an unconsumed request expires by itself. */
     private fun cancel(requestId: String) {
-        if (verifier.unavailableReason() != null) return
+        if (verifier.unavailableForSessionCall() != null) return
         try {
             app.contentResolver.call(
                 SessionContract.SESSION_URI,

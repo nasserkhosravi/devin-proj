@@ -430,6 +430,134 @@ class ShakeControllerTest {
         assertFalse(listener.events.any { it.onMainThread })
     }
 
+    @Test
+    fun `polling continues when consent screen becomes unavailable after session launch`() {
+        resumeHost()
+        shake()
+        settle()
+
+        // Consent screen is disabled after launch while the session provider remains active.
+        shadowOf(app.packageManager).addOrUpdateActivity(
+            ActivityInfo().apply {
+                packageName = SessionContract.DEVIN_PACKAGE
+                name = SessionContract.SESSION_ACTIVITY
+                exported = true
+                enabled = false
+            },
+        )
+        provider.state = { FakeDevinProvider.sessionState("recording") }
+        poll()
+        assertTrue("Disabling consent screen during active session aborted polling", listener.failures.isEmpty())
+        shake()
+        assertEquals("Active session must keep suppressing duplicate shakes", 1, provider.starts.size)
+
+        provider.state = { FakeDevinProvider.sessionState("ready") }
+        poll()
+        assertEquals(listOf("ready"), listener.sessionStates.map { it.state })
+
+        // Re-enabling the consent screen allows the next shake to launch a new request.
+        shadowOf(app.packageManager).addOrUpdateActivity(
+            ActivityInfo().apply {
+                packageName = SessionContract.DEVIN_PACKAGE
+                name = SessionContract.SESSION_ACTIVITY
+                exported = true
+                enabled = true
+            },
+        )
+        shake()
+        settle()
+        assertEquals(2, provider.starts.size)
+    }
+
+    @Test
+    fun `host remains usable across multi-activity transitions and without Devin installed`() {
+        removeDevin()
+        val secondActivity = org.robolectric.Robolectric.buildActivity(HostActivity::class.java).get()
+
+        // Host transitions between activities and shakes repeatedly without Devin installed.
+        controller.lifecycleCallbacks.onActivityResumed(hostActivity)
+        controller.lifecycleCallbacks.onActivityResumed(secondActivity)
+        controller.lifecycleCallbacks.onActivityPaused(hostActivity)
+        awaitController()
+
+        shake()
+        assertEquals(listOf(DevinShakeEvent.REASON_DEVIN_NOT_INSTALLED), listener.failures.map { it.reason })
+
+        // Leaving foreground completely unregisters sensor and ignores shakes cleanly.
+        controller.lifecycleCallbacks.onActivityPaused(secondActivity)
+        awaitController()
+        shake()
+        assertEquals(1, listener.failures.size)
+        assertTrue(provider.calls.isEmpty())
+    }
+
+    @Test
+    fun `transient provider lookup failure after a minute of polling respects grace period and recovers`() {
+        val flakyPm = FlakyProviderPackageManager(app.packageManager)
+        val wrappedApp = object : Application() {
+            init {
+                attachBaseContext(app)
+            }
+            override fun getPackageManager(): android.content.pm.PackageManager = flakyPm
+            override fun getPackageName(): String = app.packageName
+        }
+        controller.stop()
+        controller = ShakeController(wrappedApp, DevinShakeConfig(HOST_BUILD_LABEL, listener))
+        controller.start()
+
+        resumeHost()
+        shake()
+        settle()
+
+        // 60 seconds of healthy polling.
+        repeat(20) { poll() }
+
+        // Transient PackageManager binder error + unanswered provider for 9 seconds (< 30 s grace period).
+        flakyPm.failResolveProvider = true
+        provider.state = { null }
+        repeat(3) {
+            ShadowSystemClock.advanceBy(Duration.ofSeconds(3))
+            awaitController()
+            settle()
+        }
+        assertTrue("Transient lookup failure bypassed the 30-second polling grace period: ${listener.failures}", listener.failures.isEmpty())
+        shake()
+        assertEquals("Duplicate shake during grace period must stay suppressed", 1, provider.starts.size)
+
+        // Lookup and provider recover: session remains followed until completion.
+        flakyPm.failResolveProvider = false
+        provider.state = { FakeDevinProvider.sessionState("recording") }
+        poll()
+        assertTrue(listener.failures.isEmpty())
+
+        provider.state = { FakeDevinProvider.sessionState("ready") }
+        poll()
+        assertEquals(listOf("ready"), listener.sessionStates.map { it.state })
+    }
+
+    @Test
+    fun `cancelling an accepted request still notifies Devin when consent screen goes missing before launch`() {
+        resumeHost()
+        provider.start = { call ->
+            // Between provider acceptance and main-thread startActivity, the consent screen becomes disabled.
+            shadowOf(app.packageManager).addOrUpdateActivity(
+                ActivityInfo().apply {
+                    packageName = SessionContract.DEVIN_PACKAGE
+                    name = SessionContract.SESSION_ACTIVITY
+                    exported = false
+                },
+            )
+            FakeDevinProvider.ok("session-1")
+        }
+        hostActivity.startFailure = SecurityException("Consent screen is no longer exported")
+
+        shake()
+        settle()
+
+        assertEquals(listOf(DevinShakeEvent.REASON_DEVIN_ACTIVITY_RESTRICTED), listener.failures.map { it.reason })
+        assertRequestCancelled(provider.starts.single())
+    }
+
     // --- Helpers ---
 
     private fun installDevin(withConsentScreen: Boolean = true) {
@@ -520,4 +648,116 @@ class ShakeControllerTest {
         const val HOST_BUILD_LABEL = "DevCloudQADebug"
         const val AWAIT_SECONDS = 10L
     }
+}
+
+@Suppress("DEPRECATION")
+private class FlakyProviderPackageManager(
+    private val delegate: android.content.pm.PackageManager,
+) : android.content.pm.PackageManager() {
+    @Volatile
+    var failResolveProvider = false
+
+    override fun resolveContentProvider(name: String, flags: Int): android.content.pm.ProviderInfo? {
+        if (failResolveProvider) throw RuntimeException("Transient PackageManager binder failure")
+        return delegate.resolveContentProvider(name, flags)
+    }
+
+    override fun getPackageInfo(packageName: String, flags: Int): PackageInfo = delegate.getPackageInfo(packageName, flags)
+    override fun getPackageInfo(packageName: String, flags: PackageInfoFlags): PackageInfo = delegate.getPackageInfo(packageName, flags)
+    override fun getPackageInfo(versionedPackage: android.content.pm.VersionedPackage, flags: Int): PackageInfo = delegate.getPackageInfo(versionedPackage, flags)
+    override fun currentToCanonicalPackageNames(names: Array<out String>): Array<String> = delegate.currentToCanonicalPackageNames(names)
+    override fun canonicalToCurrentPackageNames(names: Array<out String>): Array<String> = delegate.canonicalToCurrentPackageNames(names)
+    override fun getLaunchIntentForPackage(packageName: String): Intent? = delegate.getLaunchIntentForPackage(packageName)
+    override fun getLeanbackLaunchIntentForPackage(packageName: String): Intent? = delegate.getLeanbackLaunchIntentForPackage(packageName)
+    override fun getPackageGids(packageName: String): IntArray = delegate.getPackageGids(packageName)
+    override fun getPackageGids(packageName: String, flags: Int): IntArray = delegate.getPackageGids(packageName, flags)
+    override fun getPackageUid(packageName: String, flags: Int): Int = delegate.getPackageUid(packageName, flags)
+    override fun getPermissionInfo(name: String, flags: Int) = delegate.getPermissionInfo(name, flags)
+    override fun queryPermissionsByGroup(permissionGroup: String?, flags: Int) = delegate.queryPermissionsByGroup(permissionGroup, flags)
+    override fun getPermissionGroupInfo(name: String, flags: Int) = delegate.getPermissionGroupInfo(name, flags)
+    override fun getAllPermissionGroups(flags: Int) = delegate.getAllPermissionGroups(flags)
+    override fun getApplicationInfo(packageName: String, flags: Int) = delegate.getApplicationInfo(packageName, flags)
+    override fun getActivityInfo(component: android.content.ComponentName, flags: Int) = delegate.getActivityInfo(component, flags)
+    override fun getReceiverInfo(component: android.content.ComponentName, flags: Int) = delegate.getReceiverInfo(component, flags)
+    override fun getServiceInfo(component: android.content.ComponentName, flags: Int) = delegate.getServiceInfo(component, flags)
+    override fun getProviderInfo(component: android.content.ComponentName, flags: Int) = delegate.getProviderInfo(component, flags)
+    override fun getInstalledPackages(flags: Int) = delegate.getInstalledPackages(flags)
+    override fun getPackagesHoldingPermissions(permissions: Array<out String>, flags: Int) = delegate.getPackagesHoldingPermissions(permissions, flags)
+    override fun checkPermission(permName: String, pkgName: String) = delegate.checkPermission(permName, pkgName)
+    override fun isPermissionRevokedByPolicy(permName: String, pkgName: String) = delegate.isPermissionRevokedByPolicy(permName, pkgName)
+    override fun addPermission(info: android.content.pm.PermissionInfo) = delegate.addPermission(info)
+    override fun addPermissionAsync(info: android.content.pm.PermissionInfo) = delegate.addPermissionAsync(info)
+    override fun removePermission(name: String) = delegate.removePermission(name)
+    override fun checkSignatures(pkg1: String, pkg2: String) = delegate.checkSignatures(pkg1, pkg2)
+    override fun checkSignatures(uid1: Int, uid2: Int) = delegate.checkSignatures(uid1, uid2)
+    override fun getPackagesForUid(uid: Int) = delegate.getPackagesForUid(uid)
+    override fun getNameForUid(uid: Int) = delegate.getNameForUid(uid)
+    override fun getInstalledApplications(flags: Int) = delegate.getInstalledApplications(flags)
+    override fun isInstantApp() = delegate.isInstantApp
+    override fun isInstantApp(packageName: String) = delegate.isInstantApp(packageName)
+    override fun getInstantAppCookieMaxBytes() = delegate.instantAppCookieMaxBytes
+    override fun getInstantAppCookie() = delegate.instantAppCookie
+    override fun clearInstantAppCookie() = delegate.clearInstantAppCookie()
+    override fun updateInstantAppCookie(cookie: ByteArray?) = delegate.updateInstantAppCookie(cookie)
+    override fun getSystemSharedLibraryNames() = delegate.systemSharedLibraryNames
+    override fun getSharedLibraries(flags: Int) = delegate.getSharedLibraries(flags)
+    override fun getChangedPackages(sequenceNumber: Int) = delegate.getChangedPackages(sequenceNumber)
+    override fun getSystemAvailableFeatures() = delegate.systemAvailableFeatures
+    override fun hasSystemFeature(name: String) = delegate.hasSystemFeature(name)
+    override fun hasSystemFeature(name: String, version: Int) = delegate.hasSystemFeature(name, version)
+    override fun resolveActivity(intent: Intent, flags: Int) = delegate.resolveActivity(intent, flags)
+    override fun queryIntentActivities(intent: Intent, flags: Int) = delegate.queryIntentActivities(intent, flags)
+    override fun queryIntentActivityOptions(caller: android.content.ComponentName?, specifics: Array<out Intent>?, intent: Intent, flags: Int) = delegate.queryIntentActivityOptions(caller, specifics, intent, flags)
+    override fun queryBroadcastReceivers(intent: Intent, flags: Int) = delegate.queryBroadcastReceivers(intent, flags)
+    override fun resolveService(intent: Intent, flags: Int) = delegate.resolveService(intent, flags)
+    override fun queryIntentServices(intent: Intent, flags: Int) = delegate.queryIntentServices(intent, flags)
+    override fun queryIntentContentProviders(intent: Intent, flags: Int) = delegate.queryIntentContentProviders(intent, flags)
+    override fun queryContentProviders(processName: String?, uid: Int, flags: Int) = delegate.queryContentProviders(processName, uid, flags)
+    override fun getInstrumentationInfo(className: android.content.ComponentName, flags: Int) = delegate.getInstrumentationInfo(className, flags)
+    override fun queryInstrumentation(targetPackage: String, flags: Int) = delegate.queryInstrumentation(targetPackage, flags)
+    override fun getDrawable(packageName: String, resid: Int, appInfo: android.content.pm.ApplicationInfo?) = delegate.getDrawable(packageName, resid, appInfo)
+    override fun getActivityIcon(activityName: android.content.ComponentName) = delegate.getActivityIcon(activityName)
+    override fun getActivityIcon(intent: Intent) = delegate.getActivityIcon(intent)
+    override fun getActivityBanner(activityName: android.content.ComponentName) = delegate.getActivityBanner(activityName)
+    override fun getActivityBanner(intent: Intent) = delegate.getActivityBanner(intent)
+    override fun getDefaultActivityIcon() = delegate.defaultActivityIcon
+    override fun getApplicationIcon(info: android.content.pm.ApplicationInfo) = delegate.getApplicationIcon(info)
+    override fun getApplicationIcon(packageName: String) = delegate.getApplicationIcon(packageName)
+    override fun getApplicationBanner(info: android.content.pm.ApplicationInfo) = delegate.getApplicationBanner(info)
+    override fun getApplicationBanner(packageName: String) = delegate.getApplicationBanner(packageName)
+    override fun getActivityLogo(activityName: android.content.ComponentName) = delegate.getActivityLogo(activityName)
+    override fun getActivityLogo(intent: Intent) = delegate.getActivityLogo(intent)
+    override fun getApplicationLogo(info: android.content.pm.ApplicationInfo) = delegate.getApplicationLogo(info)
+    override fun getApplicationLogo(packageName: String) = delegate.getApplicationLogo(packageName)
+    override fun getUserBadgedIcon(icon: android.graphics.drawable.Drawable, user: android.os.UserHandle) = delegate.getUserBadgedIcon(icon, user)
+    override fun getUserBadgedDrawableForDensity(drawable: android.graphics.drawable.Drawable, user: android.os.UserHandle, badgeLocation: android.graphics.Rect?, badgeDensity: Int) = delegate.getUserBadgedDrawableForDensity(drawable, user, badgeLocation, badgeDensity)
+    override fun getUserBadgedLabel(label: CharSequence, user: android.os.UserHandle) = delegate.getUserBadgedLabel(label, user)
+    override fun getText(packageName: String, resid: Int, appInfo: android.content.pm.ApplicationInfo?) = delegate.getText(packageName, resid, appInfo)
+    override fun getXml(packageName: String, resid: Int, appInfo: android.content.pm.ApplicationInfo?) = delegate.getXml(packageName, resid, appInfo)
+    override fun getApplicationLabel(info: android.content.pm.ApplicationInfo) = delegate.getApplicationLabel(info)
+    override fun getResourcesForActivity(activityName: android.content.ComponentName) = delegate.getResourcesForActivity(activityName)
+    override fun getResourcesForApplication(app: android.content.pm.ApplicationInfo) = delegate.getResourcesForApplication(app)
+    override fun getResourcesForApplication(packageName: String) = delegate.getResourcesForApplication(packageName)
+    override fun verifyPendingInstall(id: Int, verificationCode: Int) = delegate.verifyPendingInstall(id, verificationCode)
+    override fun extendVerificationTimeout(id: Int, verificationCodeAtTimeout: Int, millisecondsToDelay: Long) = delegate.extendVerificationTimeout(id, verificationCodeAtTimeout, millisecondsToDelay)
+    override fun setInstallerPackageName(targetPackage: String, installerPackageName: String?) = delegate.setInstallerPackageName(targetPackage, installerPackageName)
+    override fun getInstallerPackageName(packageName: String) = delegate.getInstallerPackageName(packageName)
+    override fun addPackageToPreferred(packageName: String) = delegate.addPackageToPreferred(packageName)
+    override fun removePackageFromPreferred(packageName: String) = delegate.removePackageFromPreferred(packageName)
+    @Deprecated("Deprecated in Java")
+    override fun getPreferredPackages(flags: Int) = delegate.getPreferredPackages(flags)
+    @Deprecated("Deprecated in Java")
+    override fun addPreferredActivity(filter: android.content.IntentFilter, match: Int, set: Array<out android.content.ComponentName>?, activity: android.content.ComponentName) = delegate.addPreferredActivity(filter, match, set, activity)
+    @Deprecated("Deprecated in Java")
+    override fun clearPackagePreferredActivities(packageName: String) = delegate.clearPackagePreferredActivities(packageName)
+    @Deprecated("Deprecated in Java")
+    override fun getPreferredActivities(outFilters: MutableList<android.content.IntentFilter>, outActivities: MutableList<android.content.ComponentName>, packageName: String?) = delegate.getPreferredActivities(outFilters, outActivities, packageName)
+    override fun setComponentEnabledSetting(componentName: android.content.ComponentName, newState: Int, flags: Int) = delegate.setComponentEnabledSetting(componentName, newState, flags)
+    override fun getComponentEnabledSetting(componentName: android.content.ComponentName) = delegate.getComponentEnabledSetting(componentName)
+    override fun setApplicationEnabledSetting(packageName: String, newState: Int, flags: Int) = delegate.setApplicationEnabledSetting(packageName, newState, flags)
+    override fun getApplicationEnabledSetting(packageName: String) = delegate.getApplicationEnabledSetting(packageName)
+    override fun isSafeMode() = delegate.isSafeMode
+    override fun setApplicationCategoryHint(packageName: String, categoryHint: Int) = delegate.setApplicationCategoryHint(packageName, categoryHint)
+    override fun getPackageInstaller() = delegate.packageInstaller
+    override fun canRequestPackageInstalls() = delegate.canRequestPackageInstalls()
 }
