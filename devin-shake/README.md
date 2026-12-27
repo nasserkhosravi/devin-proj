@@ -34,7 +34,11 @@ DevinShake.init(
         // Flavor and build type of this app. Devin stores it with the session.
         hostBuildLabel = "DevCloudQADebug",
         // Optional. Receives what the module does, for diagnostics. Never called on the main thread.
-        listener = null,
+        listener = object : DevinShakeConfig.Listener {
+            override fun onEvent(event: DevinShakeEvent) {
+                // Handle diagnostics or show a message on the main thread when a shake is rejected.
+            }
+        },
     ),
 )
 ```
@@ -47,8 +51,8 @@ was built with.
 
 ## Listener
 
-A `DevinShakeListener` receives `DevinShakeEvent` objects on the module's own thread, never on
-the main thread:
+A `DevinShakeConfig.Listener` receives `DevinShakeEvent` objects in `onEvent(event)` on the
+module's own thread, never on the main thread:
 
 | Event | Meaning |
 |---|---|
@@ -91,7 +95,7 @@ Both sides follow the same names, kept in `SessionContract` of this module and o
 | Step | Call | Answer |
 |---|---|---|
 | Start | `startSession` with `protocol_version`, `request_id`, `host_run_id`, `created_at_utc_ms`, `created_at_elapsed_ms`, `host_package`, `host_version_code`, `host_version_name`, `host_build_label`, `sdk_version` | `status` and, with `OK`, `session_id` |
-| Follow | `getSessionState` with `protocol_version`, `request_id` | `status` and `session_state` |
+| Follow | `getSessionState` with `protocol_version`, `request_id`, `host_run_id` | `status` and `session_state` |
 | Cancel | `cancelSession` with `protocol_version`, `request_id` | `status` |
 
 Every key carries the prefix `devin.`. Status codes are `OK`, `EXPIRED`, `DUPLICATE`, `OUTDATED`,
