@@ -13,9 +13,12 @@ import com.khosravi.devin.present.testing.SessionFixture
 import com.khosravi.devin.present.testing.SessionFixture.CLIENT
 import com.khosravi.devin.present.testing.SessionFixture.CLIENT_UID
 import com.khosravi.devin.present.testing.SessionRequestFixture
+import com.khosravi.devin.present.testing.SessionRows
+import org.json.JSONObject
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
@@ -35,6 +38,8 @@ import java.util.concurrent.ScheduledExecutorService
 import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
 
 /**
  * APP-05: an unsaved terminal overlay retry must never overwrite a newer overlay that replaced it
@@ -133,14 +138,8 @@ class SessionOverlayRetryTest {
         assertEquals(1, scheduler.pendingScheduledCount)
         assertEquals("Cancelled state must not be on disk yet", SessionState.PENDING_CONSENT, store.load(sessionId)?.state)
 
-        val retryDone = CountDownLatch(1)
-        val retryThread = Thread {
-            try {
-                scheduler.runOnePendingTask()
-            } finally {
-                retryDone.countDown()
-            }
-        }
+        val retryTask = FutureTask<Unit>(Callable { scheduler.runOnePendingTask(); Unit })
+        val retryThread = Thread(retryTask, "overlay-retry-delete-race")
         try {
             synchronized(ioLock) {
                 retryThread.start()
@@ -148,8 +147,7 @@ class SessionOverlayRetryTest {
                 // Reentrant for this thread: completes the whole delete while the retry waits outside the lock.
                 assertTrue(controller.delete(sessionId))
             }
-            assertTrue("Retry did not finish", retryDone.await(5, TimeUnit.SECONDS))
-            retryThread.join(5_000L)
+            retryTask.get(5, TimeUnit.SECONDS)
         } finally {
             if (retryThread.isAlive) retryThread.join(5_000L)
         }
@@ -160,7 +158,9 @@ class SessionOverlayRetryTest {
         // Restart against the same directory: startup recovery must find nothing to recover or notify.
         val restarted = newController(store = refusingStore, scheduler = scheduler, notifications = notifications)
         restarted.recoverInterruptedSessions()
-        Thread.sleep(200L)
+        val restartedReader = SessionController::class.java.getDeclaredField("storeReader").apply { isAccessible = true }
+            .let { it.get(restarted) as java.util.concurrent.ExecutorService }
+        restartedReader.submit { }.get(5, TimeUnit.SECONDS)
         shadowOf(Looper.getMainLooper()).idle()
 
         assertNull(restarted.session(sessionId))
@@ -191,14 +191,8 @@ class SessionOverlayRetryTest {
         val olderOverlay = controller.session(sessionId)!!
         assertEquals("older-overlay", olderOverlay.detail)
 
-        val retryDone = CountDownLatch(1)
-        val retryThread = Thread {
-            try {
-                scheduler.runOnePendingTask()
-            } finally {
-                retryDone.countDown()
-            }
-        }
+        val retryTask = FutureTask<Unit>(Callable { scheduler.runOnePendingTask(); Unit })
+        val retryThread = Thread(retryTask, "overlay-retry-newer-overlay")
         try {
             synchronized(ioLock) {
                 retryThread.start()
@@ -208,8 +202,7 @@ class SessionOverlayRetryTest {
                 saveOrOverlay(controller, newer)
                 refuseCancelled.set(false)
             }
-            assertTrue("Retry did not finish", retryDone.await(5, TimeUnit.SECONDS))
-            retryThread.join(5_000L)
+            retryTask.get(5, TimeUnit.SECONDS)
         } finally {
             if (retryThread.isAlive) retryThread.join(5_000L)
         }
@@ -286,7 +279,9 @@ class SessionOverlayRetryTest {
             videoOutcomeValidator = { _, _, _ ->
                 if (Thread.currentThread().name == "rebuild-delete-wins") {
                     validationEntered.countDown()
-                    releaseValidation.await(4, TimeUnit.SECONDS)
+                    if (!releaseValidation.await(4, TimeUnit.SECONDS)) {
+                        throw AssertionError("Timed out waiting for releaseValidation before rebuild-delete-wins validation")
+                    }
                 }
                 VideoValidationResult.Valid
             },
@@ -436,13 +431,12 @@ class SessionOverlayRetryTest {
         val sessionId = createClosedDeletableNeedingRebuild(controller, "fix3-normal-rebuild")
 
         invokeSettleReportOf(controller, sessionId)
-        val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
-        while (System.nanoTime() < deadline) {
+        val rebuiltReady = SessionFixture.await(5_000L) {
             scheduler.runAllPendingNow()
             shadowOf(Looper.getMainLooper()).idle()
-            if (store.load(sessionId)?.state == SessionState.READY && store.reportFile(sessionId).isFile) break
-            Thread.sleep(10L)
+            store.load(sessionId)?.takeIf { it.state == SessionState.READY && store.reportFile(sessionId).isFile }
         }
+        assertNotNull("Timed out waiting for rebuilt READY state after report rebuild", rebuiltReady)
 
         assertEquals(SessionState.READY, store.load(sessionId)?.state)
         assertTrue("Rebuilt report.json must exist", store.reportFile(sessionId).isFile)
@@ -460,7 +454,9 @@ class SessionOverlayRetryTest {
         return object : SessionLogSource by delegate {
             override fun readEvents(clientPackage: String, fromUtcMs: Long, toUtcMs: Long): RowRead {
                 entered.countDown()
-                release.await(5, TimeUnit.SECONDS)
+                if (!release.await(5, TimeUnit.SECONDS)) {
+                    throw AssertionError("Timed out waiting for release of pausingLogSource.readEvents for $clientPackage")
+                }
                 return delegate.readEvents(clientPackage, fromUtcMs, toUtcMs)
             }
 
@@ -471,7 +467,9 @@ class SessionOverlayRetryTest {
                 pendingOnly: Boolean,
             ): RowRead {
                 entered.countDown()
-                release.await(5, TimeUnit.SECONDS)
+                if (!release.await(5, TimeUnit.SECONDS)) {
+                    throw AssertionError("Timed out waiting for release of pausingLogSource.readAttempts for $clientPackage")
+                }
                 return delegate.readAttempts(clientPackage, writtenSinceUtcMs, alsoRowIds, pendingOnly)
             }
         }
@@ -536,13 +534,12 @@ class SessionOverlayRetryTest {
             // Finish the report rebuild and verify consistent state after restart.
             // Because oldOverlay carried a non-null detail, SessionRecord.asEnded() resolves to INCOMPLETE with a rebuilt report.
             releaseReport.countDown()
-            val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
-            while (System.nanoTime() < deadline) {
+            val settled = SessionFixture.await(5_000L) {
                 scheduler.runAllPendingNow()
                 shadowOf(Looper.getMainLooper()).idle()
-                if (store.load(sessionId)?.state == SessionState.INCOMPLETE && store.reportFile(sessionId).isFile) break
-                Thread.sleep(10L)
+                store.load(sessionId)?.takeIf { it.state == SessionState.INCOMPLETE && store.reportFile(sessionId).isFile }
             }
+            assertNotNull("Timed out waiting for persisted INCOMPLETE after report rebuild", settled)
         } finally {
             releaseReport.countDown()
         }
@@ -657,6 +654,526 @@ class SessionOverlayRetryTest {
         scheduler.runOnePendingTask()
         assertEquals("newer-target-overlay", store.load(sessionId)?.detail)
         assertEquals("other-session-overlay", store.load(otherSessionId)?.detail)
+    }
+
+    // --- P2: Report completion before a newer pending terminal write retries ---
+
+    private fun invokeOnReportFailed(controller: SessionController, sessionId: String, error: String) {
+        val method = SessionController::class.java.getDeclaredMethod(
+            "onReportFailed",
+            String::class.java,
+            String::class.java,
+        ).apply { isAccessible = true }
+        method.invoke(controller, sessionId, error)
+    }
+
+    private fun invokeCompleteSession(controller: SessionController, sessionId: String) {
+        val method = SessionController::class.java.getDeclaredMethod(
+            "completeSession",
+            String::class.java,
+            VideoValidationResult::class.java,
+        ).apply { isAccessible = true }
+        method.invoke(controller, sessionId, VideoValidationResult.Valid)
+    }
+
+    private fun runWorkerBlocking(name: String, block: () -> Unit): FutureTask<Unit> {
+        val task = FutureTask<Unit>(Callable { block() })
+        Thread(task, name).start()
+        return task
+    }
+
+    private class CompletionFixture(
+        val sessionId: String,
+        val newerOverlay: SessionRecord,
+        val customStore: SessionStore,
+        val refuseTerminalSave: AtomicBoolean,
+        val refuseOverlaySave: AtomicBoolean,
+        val notifiedRecords: MutableList<SessionRecord>,
+        val unrelatedSessionId: String?,
+        val unrelatedOverlay: SessionRecord?,
+        val allowUnrelatedOverlayWrites: (() -> Unit)?,
+    )
+
+    /**
+     * Builds a real report.json + network.har through SessionReportBuilder (settleReportOf ->
+     * buildLater -> onReportBuilt -> completeSession) for a closed FINALIZING session, refusing
+     * the terminal session.json write so disk stays FINALIZING with a queued unsavedCompletions retry.
+     * Then, under `sessionIoLock` via legitimate production `onReportFailed`, stores a newer INCOMPLETE
+     * overlay (distinct `state` and `reportFailure`; distinct non-null `detail` on overlay is covered by the
+     * third test below) whose save is refused and queued in [ManualScheduledExecutor].
+     */
+    private fun buildCompletionFixture(
+        scheduler: ManualScheduledExecutor,
+        requestId: String,
+        targetDetail: String? = null,
+        newerError: String = "newer-pending-error",
+        withUnrelatedOverlay: Boolean = false,
+    ): Pair<SessionController, CompletionFixture> {
+        val terminalSaveAttempts = AtomicInteger(0)
+        val terminalSaveReached = CountDownLatch(1)
+        val refuseTerminalSave = AtomicBoolean(true)
+        val refuseOverlaySave = AtomicBoolean(true)
+        val sessionIdRef = AtomicReference<String?>(null)
+        val unrelatedIdRef = AtomicReference<String?>(null)
+        val refuseUnrelatedOverlay = AtomicBoolean(true)
+        val notifiedRecords = java.util.Collections.synchronizedList(ArrayList<SessionRecord>())
+        val notifications = object : SessionNotifications(app) {
+            override fun areNotificationsEnabled(): Boolean = true
+            override fun showReport(record: SessionRecord, summary: SessionReportSummary) {
+                notifiedRecords.add(record)
+            }
+        }
+
+        val customStore = object : SessionStore(rootDir) {
+            override fun save(record: SessionRecord) {
+                if (refuseUnrelatedOverlay.get() && record.sessionId == unrelatedIdRef.get() &&
+                    record.state == SessionState.CANCELLED && record.detail == "unrelated-cancel-detail"
+                ) {
+                    throw IOException("Disk temporarily refuses unrelated overlay")
+                }
+                val sid = sessionIdRef.get()
+                if (sid != null && record.sessionId == sid) {
+                    if (refuseOverlaySave.get() && record.reportFailure == "The report could not be built: $newerError") {
+                        throw IOException("Disk temporarily refuses newer pending overlay")
+                    }
+                    val matchesCompletedTarget = record.reportFailure == null &&
+                        if (targetDetail == null) record.state == SessionState.READY else record.state == SessionState.INCOMPLETE
+                    if (refuseTerminalSave.get() && matchesCompletedTarget) {
+                        terminalSaveAttempts.incrementAndGet()
+                        terminalSaveReached.countDown()
+                        throw IOException("Disk temporarily read-only for completed state")
+                    }
+                }
+                super.save(record)
+            }
+        }
+
+        val logSource = FakeLogSource()
+        val controller = newController(
+            store = customStore,
+            scheduler = scheduler,
+            notifications = notifications,
+            reportLogSource = logSource,
+            videoOutcomeValidator = { _, _, _ -> VideoValidationResult.Valid },
+        )
+        val sessionId = startPendingConsent(controller, requestId)
+        sessionIdRef.set(sessionId)
+        controller.takeForConsent(requestId = null, sessionId = sessionId)
+        controller.onConsentGranted(sessionId)
+        val bytes = ByteArray(128) { (it + 5).toByte() }
+        controller.videoFile(sessionId).writeBytes(bytes)
+        val now = System.currentTimeMillis()
+        val seeded = customStore.load(sessionId)!!.copy(
+            state = SessionState.FINALIZING,
+            stopReason = StopReason.USER,
+            detail = targetDetail,
+            requestedAtUtcMs = now - 40_000L,
+            recordingStartedAtUtcMs = now - 35_000L,
+            firstFrameUtcMs = now - 30_000L,
+            firstFramePtsUs = 1_000_000L,
+            lastFrameUtcMs = now - 21_000L,
+            lastFramePtsUs = 10_000_000L,
+            stopRequestedAtUtcMs = now - 21_000L,
+            captureStoppedAtUtcMs = now - 20_000L,
+            frameCount = 12,
+            videoSizeBytes = bytes.size.toLong(),
+            videoClosed = true,
+            reportFailure = null,
+        )
+        logSource.events = listOf(SessionRows.event(11, seeded.firstFrameUtcMs!! + 500L, tag = "qa", value = "captured"))
+        customStore.save(seeded)
+
+        invokeSettleReportOf(controller, sessionId)
+        assertTrue(
+            "Report completion must reach its terminal session.json save branch for $requestId",
+            terminalSaveReached.await(8, TimeUnit.SECONDS),
+        )
+        assertTrue("Report must be written to disk", customStore.reportFile(sessionId).isFile)
+        assertTrue("HAR must be written to disk", customStore.harFile(sessionId).isFile)
+        assertEquals(SessionState.FINALIZING, customStore.load(sessionId)?.state)
+        assertTrue("Completion retry must be queued", scheduler.pendingScheduledCount >= 1)
+        val attemptsBeforeOverlay = terminalSaveAttempts.get()
+
+        invokeOnReportFailed(controller, sessionId, newerError)
+        val newerOverlay = controller.session(sessionId)!!
+        assertEquals(SessionState.INCOMPLETE, newerOverlay.state)
+        assertEquals("The report could not be built: $newerError", newerOverlay.reportFailure)
+        assertEquals("Newer overlay write must have failed so disk stays FINALIZING", SessionState.FINALIZING, customStore.load(sessionId)?.state)
+        assertEquals("Effective state before completion must be the newer overlay", newerOverlay, controller.session(sessionId))
+        assertTrue("Newer overlay retry must be queued (and held in ManualScheduledExecutor)", scheduler.pendingScheduledCount >= 1)
+        assertEquals("No completion save may run while retry is held", attemptsBeforeOverlay, terminalSaveAttempts.get())
+
+        var unrelatedBefore: SessionRecord? = null
+        var allowUnrelatedWrites: (() -> Unit)? = null
+        if (withUnrelatedOverlay) {
+            val otherId = startPendingConsent(controller, "$requestId-unrelated")
+            unrelatedIdRef.set(otherId)
+            controller.requestStop(otherId, StopReason.HOST_CANCELLED, detail = "unrelated-cancel-detail")
+            unrelatedBefore = controller.session(otherId)!!
+            assertEquals(SessionState.CANCELLED, unrelatedBefore.state)
+            assertEquals("unrelated-cancel-detail", unrelatedBefore.detail)
+            assertEquals(SessionState.PENDING_CONSENT, customStore.load(otherId)?.state)
+            allowUnrelatedWrites = { refuseUnrelatedOverlay.set(false) }
+        }
+
+        return controller to CompletionFixture(
+            sessionId = sessionId,
+            newerOverlay = newerOverlay,
+            customStore = customStore,
+            refuseTerminalSave = refuseTerminalSave,
+            refuseOverlaySave = refuseOverlaySave,
+            notifiedRecords = notifiedRecords,
+            unrelatedSessionId = unrelatedBefore?.sessionId,
+            unrelatedOverlay = unrelatedBefore,
+            allowUnrelatedOverlayWrites = allowUnrelatedWrites,
+        )
+    }
+
+    /**
+     * Verifies newer overlay survives on disk and after restart, report metadata matches the final
+     * record once reconciled, and the superseded stale completion target was neither notified nor saved.
+     */
+    private fun assertOverlaySurvivedCompletionAndRetry(
+        controller: SessionController,
+        fixture: CompletionFixture,
+        scheduler: ManualScheduledExecutor,
+        otherOverlayCheck: (() -> Unit)? = null,
+    ) {
+        val sessionId = fixture.sessionId
+        val finalRecord = fixture.customStore.load(sessionId)
+            ?: throw AssertionError("Expected session.json on disk after retry drain for $sessionId")
+        assertEquals("Newer overlay state must be on disk", fixture.newerOverlay.state, finalRecord.state)
+        assertEquals("Newer overlay reportFailure must survive on disk", fixture.newerOverlay.reportFailure, finalRecord.reportFailure)
+        assertEquals("Newer overlay detail must survive on disk", fixture.newerOverlay.detail, finalRecord.detail)
+        assertEquals("Effective record must equal persisted newer record", finalRecord, controller.session(sessionId))
+
+        scheduler.runAllPendingNow()
+        shadowOf(Looper.getMainLooper()).idle()
+        assertEquals(0, scheduler.pendingScheduledCount)
+
+        assertFalse("A session still carrying reportFailure must not be shareable", controller.canShare(finalRecord))
+
+        val restartScheduler = ManualScheduledExecutor()
+        val restartedNotifications = java.util.Collections.synchronizedList(ArrayList<String>())
+        val restarted = newController(
+            store = fixture.customStore,
+            scheduler = restartScheduler,
+            notifications = object : SessionNotifications(app) {
+                override fun areNotificationsEnabled(): Boolean = true
+                override fun showReport(record: SessionRecord, summary: SessionReportSummary) {
+                    restartedNotifications.add(record.sessionId)
+                }
+            },
+            reportLogSource = FakeLogSource(),
+            videoOutcomeValidator = { _, _, _ -> VideoValidationResult.Valid },
+        )
+        assertEquals("Newer record must survive restart", fixture.newerOverlay.reportFailure, restarted.session(sessionId)?.reportFailure)
+        assertEquals("Newer state must survive restart", fixture.newerOverlay.state, restarted.session(sessionId)?.state)
+        assertEquals("Effective record matches durable record after restart", fixture.customStore.load(sessionId), restarted.session(sessionId))
+        assertFalse("Restart must not post a stale ready notification for a failed overlay", sessionId in restartedNotifications)
+
+        // Reconcile after restart through the production startup recovery path: report is rebuilt to match the
+        // surviving record and report.json "session" metadata must match the final durable record.
+        val storeReaderField = SessionController::class.java.getDeclaredField("storeReader").apply { isAccessible = true }
+        val storeReader = storeReaderField.get(restarted) as java.util.concurrent.ExecutorService
+        restarted.recoverInterruptedSessions()
+        storeReader.submit { }.get(8, TimeUnit.SECONDS)
+        restartScheduler.runAllPendingNow()
+        shadowOf(Looper.getMainLooper()).idle()
+        val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(8)
+        var lastSeen: SessionRecord? = null
+        while (System.nanoTime() < deadline) {
+            restartScheduler.runAllPendingNow()
+            shadowOf(Looper.getMainLooper()).idle()
+            lastSeen = fixture.customStore.load(sessionId)
+            if (lastSeen?.let { it.reportFailure == null && it.state.isOver && it.state != SessionState.CANCELLED } == true) break
+            Thread.sleep(20L)
+        }
+        val reconciled = lastSeen?.takeIf { it.reportFailure == null && it.state.isOver && it.state != SessionState.CANCELLED }
+            ?: throw AssertionError("Timed out waiting for reconciled terminal record; last=$lastSeen reportState=${JSONObject(fixture.customStore.reportFile(sessionId).readText()).getJSONObject("session").optString("state")}")
+        assertEquals("Reconciled terminal record must keep surviving report outcome", fixture.newerOverlay.asEnded(), reconciled)
+        assertEquals("Reconciled record must be durable", reconciled, fixture.customStore.load(sessionId))
+        val reportSession = JSONObject(fixture.customStore.reportFile(sessionId).readText()).getJSONObject("session")
+        assertEquals(sessionId, reportSession.getString("session_id"))
+        assertEquals("report.json session.state must match final durable state", reconciled.state.name, reportSession.getString("state"))
+        assertEquals(
+            "report.json session.report_failure must match final durable record",
+            reconciled.reportFailure,
+            reportSession.optString("report_failure")?.takeIf { it.isNotEmpty() },
+        )
+        assertFalse(
+            "Stale completion must not post a ready notification while a newer overlay is pending",
+            fixture.notifiedRecords.any { it.sessionId == sessionId && it.reportFailure == null && it.state != SessionState.INCOMPLETE },
+        )
+        otherOverlayCheck?.invoke()
+    }
+
+    @Test
+    fun `valid completion before newer pending overlay retry preserves newer state and drains cleanly`() {
+        // Case 1: stale completion target is READY (targetDetail = null), newer overlay is INCOMPLETE + reportFailure.
+        run {
+            val scheduler = ManualScheduledExecutor()
+            val (controller, fixture) = buildCompletionFixture(scheduler, "p2-completion-first", targetDetail = null)
+            val sessionId = fixture.sessionId
+
+            // Hold retry completely: remove queued retry tasks without executing them while completion runs.
+            val heldTasks = ArrayList<Runnable>()
+            while (true) {
+                val next = scheduler.pollOnePendingTask() ?: break
+                heldTasks.add(next)
+            }
+
+            // Force valid completion to finish first on a worker, proving it reached the store.save branch
+            // (refuseTerminalSave = false lets target save; FutureTask.get propagates worker exceptions).
+            fixture.refuseTerminalSave.set(false)
+            runWorkerBlocking("p2-forced-completion") {
+                invokeCompleteSession(controller, sessionId)
+            }.get(5, TimeUnit.SECONDS)
+            shadowOf(Looper.getMainLooper()).idle()
+
+            // BEFORE releasing retry, observe effective state and disk.
+            assertEquals(
+                "Newer overlay must remain effective before retry is released",
+                fixture.newerOverlay,
+                controller.session(sessionId),
+            )
+            assertEquals(
+                "Disk must NOT be overwritten with stale completion target before retry",
+                SessionState.FINALIZING,
+                fixture.customStore.load(sessionId)?.state,
+            )
+
+            // Release the held retry and drain until durable quiescence.
+            fixture.refuseOverlaySave.set(false)
+            heldTasks.forEach { it.run() }
+            scheduler.runAllPendingNow()
+            shadowOf(Looper.getMainLooper()).idle()
+            assertNotNull(
+                "Timed out waiting for newer overlay retry to persist and queue to drain",
+                SessionFixture.await(5_000L) {
+                    scheduler.runAllPendingNow()
+                    fixture.customStore.load(sessionId)?.takeIf {
+                        it.reportFailure == fixture.newerOverlay.reportFailure && scheduler.pendingScheduledCount == 0
+                    }
+                },
+            )
+            assertOverlaySurvivedCompletionAndRetry(controller, fixture, scheduler)
+        }
+
+        // Case 2: completion target is INCOMPLETE with detail, newer overlay has distinct reportFailure and
+        // also a distinct detail via newer detail overlay path (verified below for detail overlay too).
+        run {
+            val scheduler = ManualScheduledExecutor()
+            val (controller, fixture) = buildCompletionFixture(
+                scheduler,
+                "p2-completion-first-incomplete",
+                targetDetail = "original-finalizing-detail",
+                newerError = "second-attempt-report-failure",
+            )
+            val heldTasks = ArrayList<Runnable>()
+            while (true) {
+                val next = scheduler.pollOnePendingTask() ?: break
+                heldTasks.add(next)
+            }
+            fixture.refuseTerminalSave.set(false)
+            runWorkerBlocking("p2-forced-completion-2") {
+                invokeCompleteSession(controller, fixture.sessionId)
+            }.get(5, TimeUnit.SECONDS)
+            shadowOf(Looper.getMainLooper()).idle()
+
+            assertEquals(fixture.newerOverlay, controller.session(fixture.sessionId))
+            assertEquals(
+                "Disk FINALIZING detail must not be overwritten by completion while newer overlay is held",
+                "original-finalizing-detail",
+                fixture.customStore.load(fixture.sessionId)?.detail,
+            )
+            assertEquals(SessionState.FINALIZING, fixture.customStore.load(fixture.sessionId)?.state)
+
+            fixture.refuseOverlaySave.set(false)
+            heldTasks.forEach { it.run() }
+            scheduler.runAllPendingNow()
+            shadowOf(Looper.getMainLooper()).idle()
+            SessionFixture.await(5_000L) {
+                scheduler.runAllPendingNow()
+                fixture.customStore.load(fixture.sessionId)?.takeIf {
+                    it.reportFailure == fixture.newerOverlay.reportFailure && scheduler.pendingScheduledCount == 0
+                }
+            }
+            assertOverlaySurvivedCompletionAndRetry(controller, fixture, scheduler)
+        }
+    }
+
+    @Test
+    fun `newer pending overlay retry before valid completion wins and unrelated session overlays stay intact`() {
+        val scheduler = ManualScheduledExecutor()
+        val (controller, fixture) = buildCompletionFixture(
+            scheduler,
+            "p2-reverse-main",
+            targetDetail = null,
+            withUnrelatedOverlay = true,
+        )
+        assertNotNull("Unrelated session overlay must have been created", fixture.unrelatedSessionId)
+        val unrelatedId = fixture.unrelatedSessionId!!
+        val unrelatedOverlay = fixture.unrelatedOverlay!!
+        assertEquals("unrelated-cancel-detail", unrelatedOverlay.detail)
+        assertEquals(SessionState.PENDING_CONSENT, fixture.customStore.load(unrelatedId)?.state)
+
+        // Retry runs FIRST for all held tasks (persisting both newer overlays), then completion runs and must not clobber them.
+        fixture.refuseOverlaySave.set(false)
+        fixture.refuseTerminalSave.set(false)
+        fixture.allowUnrelatedOverlayWrites?.invoke()
+        scheduler.runAllPendingNow()
+        shadowOf(Looper.getMainLooper()).idle()
+        assertNotNull(
+            "Timed out waiting for held retries to persist newer overlay and unrelated overlay",
+            SessionFixture.await(5_000L) {
+                scheduler.runAllPendingNow()
+                val diskA = fixture.customStore.load(fixture.sessionId)
+                val diskB = fixture.customStore.load(unrelatedId)
+                if (diskA?.reportFailure == fixture.newerOverlay.reportFailure && diskB?.detail == "unrelated-cancel-detail" &&
+                    diskB.state == SessionState.CANCELLED
+                ) diskA else null
+            },
+        )
+
+        // Now run valid completion after retry succeeded: must not overwrite the newer reportFailure with stale READY.
+        runWorkerBlocking("p2-completion-after-retry") {
+            invokeCompleteSession(controller, fixture.sessionId)
+        }.get(5, TimeUnit.SECONDS)
+        shadowOf(Looper.getMainLooper()).idle()
+
+        assertEquals(SessionState.CANCELLED, fixture.customStore.load(unrelatedId)?.state)
+        assertEquals("unrelated-cancel-detail", fixture.customStore.load(unrelatedId)?.detail)
+        assertEquals(unrelatedOverlay, controller.session(unrelatedId))
+
+        assertOverlaySurvivedCompletionAndRetry(
+            controller,
+            fixture,
+            scheduler,
+            otherOverlayCheck = {
+                assertEquals(SessionState.CANCELLED, fixture.customStore.load(unrelatedId)?.state)
+                assertEquals("unrelated-cancel-detail", fixture.customStore.load(unrelatedId)?.detail)
+            },
+        )
+    }
+
+    @Test
+    fun `valid completion before newer pending detail overlay retry keeps distinct detail on disk`() {
+        val scheduler = ManualScheduledExecutor()
+        val terminalSaveReached = CountDownLatch(1)
+        val refuseTerminal = AtomicBoolean(true)
+        val sessionIdRef = AtomicReference<String?>(null)
+        val refuseOverlay = AtomicBoolean(false)
+        val notified = java.util.Collections.synchronizedList(ArrayList<SessionRecord>())
+
+        val customStore = object : SessionStore(rootDir) {
+            override fun save(record: SessionRecord) {
+                val sid = sessionIdRef.get()
+                if (sid != null && record.sessionId == sid) {
+                    if (refuseTerminal.get() && record.state == SessionState.READY && record.reportFailure == null) {
+                        terminalSaveReached.countDown()
+                        throw IOException("Disk temporarily refuses terminal READY")
+                    }
+                    if (refuseOverlay.get() && record.state == SessionState.INCOMPLETE && record.detail == "newer-timeout-detail") {
+                        throw IOException("Disk temporarily refuses newer timeout detail overlay")
+                    }
+                }
+                super.save(record)
+            }
+        }
+        val controller = newController(
+            store = customStore,
+            scheduler = scheduler,
+            notifications = object : SessionNotifications(app) {
+                override fun areNotificationsEnabled(): Boolean = true
+                override fun showReport(record: SessionRecord, summary: SessionReportSummary) {
+                    notified.add(record)
+                }
+            },
+            reportLogSource = FakeLogSource(),
+            videoOutcomeValidator = { _, _, _ -> VideoValidationResult.Valid },
+        )
+        val sessionId = startPendingConsent(controller, "p2-distinct-detail")
+        sessionIdRef.set(sessionId)
+        controller.takeForConsent(requestId = null, sessionId = sessionId)
+        controller.onConsentGranted(sessionId)
+        val bytes = ByteArray(128) { (it + 1).toByte() }
+        controller.videoFile(sessionId).writeBytes(bytes)
+        val now = System.currentTimeMillis()
+        customStore.save(
+            customStore.load(sessionId)!!.copy(
+                state = SessionState.FINALIZING,
+                stopReason = StopReason.USER,
+                detail = null,
+                requestedAtUtcMs = now - 40_000L,
+                recordingStartedAtUtcMs = now - 35_000L,
+                firstFrameUtcMs = now - 30_000L,
+                firstFramePtsUs = 1_000_000L,
+                lastFrameUtcMs = now - 21_000L,
+                lastFramePtsUs = 10_000_000L,
+                stopRequestedAtUtcMs = now - 21_000L,
+                captureStoppedAtUtcMs = now - 20_000L,
+                frameCount = 12,
+                videoSizeBytes = bytes.size.toLong(),
+                videoClosed = true,
+                reportFailure = null,
+            ),
+        )
+        invokeSettleReportOf(controller, sessionId)
+        assertTrue("Completion must reach refused READY save", terminalSaveReached.await(8, TimeUnit.SECONDS))
+        assertEquals(SessionState.FINALIZING, customStore.load(sessionId)?.state)
+
+        // Store a newer INCOMPLETE overlay carrying a distinct non-null detail and timeout reportFailure via
+        // `saveOrOverlay` executed on a worker thread holding the session's own `sessionIoLock` (the exact lock
+        // production overlay writers such as `expireStaleSessions` hold when calling `saveOrOverlay`).
+        // Save refusal places it in `unsavedTerminalOverlays` and schedules a retry.
+        val ioLock = sessionIoLockOf(controller, sessionId)
+        val detailOverlay = customStore.load(sessionId)!!.copy(
+            state = SessionState.INCOMPLETE,
+            detail = "newer-timeout-detail",
+            reportFailure = "The report was not completed in time.",
+        )
+        refuseOverlay.set(true)
+        val saveTask = FutureTask<Unit>(Callable {
+            synchronized(ioLock) {
+                saveOrOverlay(controller, detailOverlay)
+            }
+            Unit
+        })
+        Thread(saveTask, "p2-newer-detail-overlay").start()
+        saveTask.get(5, TimeUnit.SECONDS)
+        assertEquals(detailOverlay, controller.session(sessionId))
+        assertEquals(SessionState.FINALIZING, customStore.load(sessionId)?.state)
+
+        val heldTasks = ArrayList<Runnable>()
+        while (true) {
+            val next = scheduler.pollOnePendingTask() ?: break
+            heldTasks.add(next)
+        }
+        refuseTerminal.set(false)
+        runWorkerBlocking("p2-detail-completion") { invokeCompleteSession(controller, sessionId) }.get(5, TimeUnit.SECONDS)
+        shadowOf(Looper.getMainLooper()).idle()
+
+        assertEquals("Distinct newer detail overlay must remain effective", detailOverlay, controller.session(sessionId))
+        assertEquals(SessionState.FINALIZING, customStore.load(sessionId)?.state)
+
+        refuseOverlay.set(false)
+        heldTasks.forEach { it.run() }
+        scheduler.runAllPendingNow()
+        shadowOf(Looper.getMainLooper()).idle()
+        assertNotNull(
+            "Timed out waiting for newer detail overlay retry to persist and queue to drain",
+            SessionFixture.await(5_000L) {
+                scheduler.runAllPendingNow()
+                customStore.load(sessionId)?.takeIf { it.detail == "newer-timeout-detail" && scheduler.pendingScheduledCount == 0 }
+            },
+        )
+        assertEquals("newer-timeout-detail", customStore.load(sessionId)?.detail)
+        assertEquals("The report was not completed in time.", customStore.load(sessionId)?.reportFailure)
+        assertEquals(detailOverlay, controller.session(sessionId))
+        assertTrue("Stale READY notification must not have been posted", notified.none { it.sessionId == sessionId })
+        val restarted = newController(store = customStore, scheduler = ManualScheduledExecutor())
+        assertEquals(detailOverlay, restarted.session(sessionId))
     }
 
     private fun awaitBlockedOnDeleteLock(thread: Thread) {

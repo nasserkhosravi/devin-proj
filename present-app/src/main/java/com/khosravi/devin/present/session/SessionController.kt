@@ -212,6 +212,9 @@ class SessionController internal constructor(
     /** Sessions whose complete artifact set is valid on disk, waiting only for their terminal record write to succeed. */
     private val unsavedCompletions = HashSet<String>()
 
+    /** The `reportFailure` value current when the latest report build/export was requested, guarded by [lock]. */
+    private val reportBuildRequestedForFailure = HashMap<String, String?>()
+
     /** Terminal INCOMPLETE or CANCELLED records that could not be persisted yet due to storage errors. */
     private val unsavedTerminalOverlays = HashMap<String, SessionRecord>()
 
@@ -1094,6 +1097,29 @@ class SessionController internal constructor(
     private fun endedRecordFor(record: SessionRecord): SessionRecord =
         if (record.state == SessionState.INCOMPLETE && record.reportFailure == null) record else record.asEnded()
 
+    /**
+     * The terminal record [completeSession] may persist for [record], or `null` when a newer report failure
+     * has superseded any report currently on disk and no rebuild was requested for it.
+     */
+    private fun completionTargetFor(
+        record: SessionRecord,
+        inCompletionRetry: Boolean,
+        knownVideoOutcome: VideoValidationResult?,
+    ): SessionRecord? {
+        if (record.state != SessionState.INCOMPLETE || record.reportFailure == null ||
+            record.reportFailure == VIDEO_CHECK_INCONCLUSIVE_DETAIL
+        ) {
+            return endedRecordFor(record)
+        }
+        val buildCoversFailure = synchronized(lock) { reportBuildRequestedForFailure[record.sessionId] == record.reportFailure }
+        return when {
+            buildCoversFailure || inCompletionRetry -> endedRecordFor(record)
+            reportBuilder.hasValidArtifacts(record, expectedState = SessionState.INCOMPLETE, knownVideoOutcome = knownVideoOutcome) ->
+                record.copy(reportFailure = null)
+            else -> null
+        }
+    }
+
     private fun clearedVideoCheckMarker(record: SessionRecord): SessionRecord =
         if (record.reportFailure == VIDEO_CHECK_INCONCLUSIVE_DETAIL) record.copy(reportFailure = null) else record
 
@@ -1110,15 +1136,25 @@ class SessionController internal constructor(
             val candidateDisk = store.load(sessionId)?.let(::withUnsavedStop) ?: return null
             val inUnsaved = synchronized(lock) { sessionId in unsavedCompletions }
             if ((!candidateDisk.waitsOnlyForReport && !inUnsaved) || !candidateDisk.isVideoClosed) return null
-            val expectedEnded = endedRecordFor(candidateDisk)
-            if (!reportBuilder.hasValidArtifacts(candidateDisk, expectedState = expectedEnded.state, knownVideoOutcome = knownVideoOutcome)) return null
+            val expectedTarget = completionTargetFor(candidateDisk, inUnsaved, knownVideoOutcome) ?: return null
+            if (!reportBuilder.hasValidArtifacts(candidateDisk, expectedState = expectedTarget.state, knownVideoOutcome = knownVideoOutcome)) return null
 
             val currentDisk = store.load(sessionId)?.let(::withUnsavedStop) ?: return null
             val stillInUnsaved = synchronized(lock) { sessionId in unsavedCompletions }
+            val pendingOverlay = synchronized(lock) { unsavedTerminalOverlays[sessionId] }
+            // A newer unsaved terminal overlay (e.g. report failure or timeout) supersedes this disk-derived
+            // completion: never write a stale target over its pending state or drop it from memory. Retire
+            // only the superseded completion marker so the overlay retry is not filtered out of retryUnsaved.
+            if (pendingOverlay != null) {
+                synchronized(lock) {
+                    unsavedCompletions.remove(sessionId)
+                }
+                return null
+            }
             if ((!currentDisk.waitsOnlyForReport && !stillInUnsaved) || !currentDisk.isVideoClosed) return null
             if (isDeleted(sessionId)) return null
-            val target = endedRecordFor(currentDisk)
-            if (target != expectedEnded) return null
+            val target = completionTargetFor(currentDisk, stillInUnsaved, knownVideoOutcome) ?: return null
+            if (target != expectedTarget) return null
             try {
                 store.save(target)
             } catch (exception: Exception) {
@@ -1136,6 +1172,7 @@ class SessionController internal constructor(
                 unsavedCompletions.remove(sessionId)
                 unsavedTerminalOverlays.remove(sessionId)
                 videoCheckRetries.remove(sessionId)
+                reportBuildRequestedForFailure.remove(sessionId)
                 finalizingSinceElapsedMs.remove(sessionId)
                 newlyCompleted = notifiedReportSessions.add(sessionId)
             }
@@ -1219,6 +1256,7 @@ class SessionController internal constructor(
                 candidate
             }
             if (isDeleted(sessionId)) return
+            synchronized(lock) { reportBuildRequestedForFailure[sessionId] = toBuild.reportFailure }
             reportBuilder.buildLater(sessionId, remainingDeliveryWindowMs(toBuild))
             armStaleCheck()
         }
@@ -1513,6 +1551,7 @@ class SessionController internal constructor(
         synchronized(lock) {
             unsavedCompletions.remove(record.sessionId)
             finalizingSinceElapsedMs.remove(record.sessionId)
+            reportBuildRequestedForFailure.remove(record.sessionId)
         }
         saveOrOverlay(ended)
         notifyChanged()
@@ -1587,6 +1626,7 @@ class SessionController internal constructor(
                 unsavedCompletions.remove(sessionId)
                 unsavedTerminalOverlays.remove(sessionId)
                 videoCheckRetries.remove(sessionId)
+                reportBuildRequestedForFailure.remove(sessionId)
                 finalizingSinceElapsedMs.remove(sessionId)
                 notifiedReportSessions.remove(sessionId)
             }
@@ -1624,6 +1664,7 @@ class SessionController internal constructor(
             settleReportOffThisThread(sessionId, retryExplicitly = true)
             return
         }
+        synchronized(lock) { reportBuildRequestedForFailure[sessionId] = record.reportFailure }
         reportBuilder.buildNow(sessionId)
     }
 
@@ -1650,15 +1691,24 @@ class SessionController internal constructor(
                 is VideoValidationResult.Invalid -> {
                     val degraded = degradeBrokenVideo(current.sessionId)
                     if (degraded != null) reportBuilder.buildLater(current.sessionId, 0L)
-                    return reportBuilder.export(current.sessionId, reconcileVideo = true)
+                    return exportWithRecordFailure(current.sessionId)
                 }
                 is VideoValidationResult.Valid -> {
                     settleReportOf(current.sessionId, retryExplicitly = true)
-                    return reportBuilder.export(current.sessionId, reconcileVideo = true)
+                    return exportWithRecordFailure(current.sessionId)
                 }
             }
         }
-        return reportBuilder.export(record.sessionId, reconcileVideo = true)
+        return exportWithRecordFailure(record.sessionId)
+    }
+
+    /** Runs [export][SessionReportBuilder.export] recording which `reportFailure` it settles, if any. */
+    private fun exportWithRecordFailure(sessionId: String): File {
+        synchronized(sessionIoLock(sessionId)) {
+            val f = readEffectiveRecord(sessionId)?.reportFailure
+            synchronized(lock) { reportBuildRequestedForFailure[sessionId] = f }
+        }
+        return reportBuilder.export(sessionId, reconcileVideo = true)
     }
 
     /** Shows, updates or removes Devin's "Record session" notification to match the settings. */
