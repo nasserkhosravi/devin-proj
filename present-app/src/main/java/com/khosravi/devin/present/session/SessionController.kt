@@ -174,6 +174,8 @@ class SessionController internal constructor(
     private val notificationSink: SessionNotifications = SessionNotifications(app),
     /** Optional tri-state video validator; when omitted, a supplied [videoValidator] is used or Android's real extractor. */
     private val videoOutcomeValidator: ((File, Long, Int) -> VideoValidationResult)? = null,
+    /** Test seam called after a new request is saved and locally owned, before the creator finishes returning. */
+    private val afterSessionSaved: (String) -> Unit = {},
 ) {
 
     private val appPref = AppPref(app)
@@ -329,11 +331,14 @@ class SessionController internal constructor(
                     Log.e(TAG, "Session request ${request.requestId} could not be saved, so it was not accepted", exception)
                     return SessionContract.response(SessionContract.STATUS_INVALID_REQUEST, "Devin could not store the session: ${exception.message}")
                 }
+                // Ownership is registered under the same per-session I/O lock as persistence, so
+                // startup recovery can never observe the saved request before its owner is known.
+                synchronized(lock) {
+                    locallyOwnedSessionIds.add(record.sessionId)
+                    deletedSessionIds.remove(record.sessionId)
+                }
             }
-            synchronized(lock) {
-                locallyOwnedSessionIds.add(record.sessionId)
-                deletedSessionIds.remove(record.sessionId)
-            }
+            afterSessionSaved(record.sessionId)
             notifyChanged()
             SessionContract.sessionResponse(record.sessionId, record.state)
         }
@@ -475,11 +480,12 @@ class SessionController internal constructor(
                     Log.e(TAG, "A session for $clientPackage could not be saved, so it was not started", exception)
                     return null
                 }
+                synchronized(lock) {
+                    locallyOwnedSessionIds.add(record.sessionId)
+                    deletedSessionIds.remove(record.sessionId)
+                }
             }
-            synchronized(lock) {
-                locallyOwnedSessionIds.add(record.sessionId)
-                deletedSessionIds.remove(record.sessionId)
-            }
+            afterSessionSaved(record.sessionId)
             notifyChanged()
             record
         }
@@ -535,15 +541,16 @@ class SessionController internal constructor(
             val updated = record.copy(consentShownAtUtcMs = System.currentTimeMillis())
             try {
                 store.save(updated)
-                updated
             } catch (exception: Exception) {
                 Log.e(TAG, "Consent timestamp of session $targetId could not be saved", exception)
                 return null
             }
-        }
-        synchronized(lock) {
-            locallyOwnedSessionIds.add(saved.sessionId)
-            deletedSessionIds.remove(saved.sessionId)
+            updated.also {
+                synchronized(lock) {
+                    locallyOwnedSessionIds.add(it.sessionId)
+                    deletedSessionIds.remove(it.sessionId)
+                }
+            }
         }
         notifyChanged()
         return saved
@@ -562,15 +569,16 @@ class SessionController internal constructor(
             )
             try {
                 store.save(updated)
-                updated
             } catch (exception: Exception) {
                 Log.e(TAG, "Recording start of session $sessionId could not be saved", exception)
                 return null
             }
-        }
-        synchronized(lock) {
-            locallyOwnedSessionIds.add(sessionId)
-            deletedSessionIds.remove(sessionId)
+            updated.also {
+                synchronized(lock) {
+                    locallyOwnedSessionIds.add(it.sessionId)
+                    deletedSessionIds.remove(it.sessionId)
+                }
+            }
         }
         notifyChanged()
         return saved
