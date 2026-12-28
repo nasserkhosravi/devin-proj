@@ -767,15 +767,25 @@ class SessionController internal constructor(
             unsavedTerminalOverlays.entries.filter { (id, _) -> id !in unsavedCompletions }.map { it.key to it.value }
         }
         for ((sessionId, overlay) in overlaysSnapshot) {
-            if (isDeleted(sessionId)) {
-                synchronized(lock) { unsavedTerminalOverlays.remove(sessionId, overlay) }
-                continue
-            }
             try {
-                synchronized(sessionIoLock(sessionId)) { store.save(overlay) }
-                synchronized(lock) {
-                    unsavedTerminalOverlays.remove(sessionId, overlay)
-                    finalizingSinceElapsedMs.remove(sessionId)
+                synchronized(sessionIoLock(sessionId)) {
+                    val deleted = synchronized(lock) { sessionId in deletedSessionIds }
+                    val current = synchronized(lock) {
+                        sessionId !in unsavedCompletions && unsavedTerminalOverlays[sessionId] == overlay
+                    }
+                    when {
+                        deleted -> synchronized(lock) {
+                            unsavedTerminalOverlays.remove(sessionId, overlay)
+                            if (unsavedTerminalOverlays[sessionId] == null) finalizingSinceElapsedMs.remove(sessionId)
+                        }
+                        current -> {
+                            store.save(overlay)
+                            synchronized(lock) {
+                                unsavedTerminalOverlays.remove(sessionId, overlay)
+                                if (unsavedTerminalOverlays[sessionId] == null) finalizingSinceElapsedMs.remove(sessionId)
+                            }
+                        }
+                    }
                 }
             } catch (exception: Exception) {
                 Log.w(TAG, "The terminal state of session $sessionId could still not be saved", exception)
