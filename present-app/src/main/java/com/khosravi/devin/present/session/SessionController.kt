@@ -708,25 +708,33 @@ class SessionController internal constructor(
     private fun retryUnsavedBody() {
         val stopsSnapshot = synchronized(lock) { unsavedStops.entries.map { it.key to it.value } }
         for ((sessionId, stop) in stopsSnapshot) {
-            if (isDeleted(sessionId)) {
-                synchronized(lock) { unsavedStops.remove(sessionId, stop) }
-                continue
-            }
             try {
                 synchronized(sessionIoLock(sessionId)) {
-                    val record = store.load(sessionId)?.takeIf { it.state == SessionState.RECORDING }
-                    if (record != null) {
-                        store.save(
-                            record.copy(
-                                state = SessionState.FINALIZING,
-                                stopRequestedAtUtcMs = stop.stopRequestedAtUtcMs,
-                                stopReason = stop.reason,
-                                detail = stop.detail,
-                            ),
-                        )
+                    val current = synchronized(lock) {
+                        when {
+                            sessionId in deletedSessionIds || sessionId in unsavedTerminalOverlays -> {
+                                unsavedStops.remove(sessionId, stop)
+                                false
+                            }
+                            unsavedStops[sessionId] != stop -> false
+                            else -> true
+                        }
+                    }
+                    if (current) {
+                        val record = store.load(sessionId)?.takeIf { it.state == SessionState.RECORDING }
+                        if (record != null) {
+                            store.save(
+                                record.copy(
+                                    state = SessionState.FINALIZING,
+                                    stopRequestedAtUtcMs = stop.stopRequestedAtUtcMs,
+                                    stopReason = stop.reason,
+                                    detail = stop.detail,
+                                ),
+                            )
+                        }
+                        synchronized(lock) { unsavedStops.remove(sessionId, stop) }
                     }
                 }
-                synchronized(lock) { unsavedStops.remove(sessionId, stop) }
             } catch (exception: Exception) {
                 Log.w(TAG, "The stop of session $sessionId could still not be saved", exception)
             }
@@ -734,23 +742,27 @@ class SessionController internal constructor(
 
         val closesSnapshot = synchronized(lock) { unsavedCloses.entries.map { it.key to it.value } }
         for ((sessionId, close) in closesSnapshot) {
-            if (isDeleted(sessionId)) {
-                synchronized(lock) { unsavedCloses.remove(sessionId, close) }
-                continue
-            }
             try {
-                var closed = false
                 synchronized(sessionIoLock(sessionId)) {
-                    val record = store.load(sessionId)?.takeIf { it.state.isActive && !it.isVideoClosed }?.let(::withUnsavedStop)
-                    if (record != null) {
-                        closeVideo(record, close.result, close.failure, close.reasonIfNeverStopped, close.readability)
-                        closed = true
+                    val current = synchronized(lock) {
+                        when {
+                            sessionId in deletedSessionIds || sessionId in unsavedTerminalOverlays -> {
+                                unsavedCloses.remove(sessionId, close)
+                                false
+                            }
+                            unsavedCloses[sessionId] != close -> false
+                            else -> true
+                        }
                     }
-                }
-                if (closed) {
-                    synchronized(lock) {
-                        unsavedCloses.remove(sessionId, close)
-                        unsavedTerminalOverlays.remove(sessionId)
+                    if (current) {
+                        val record = store.load(sessionId)?.takeIf { it.state.isActive && !it.isVideoClosed }?.let(::withUnsavedStop)
+                        if (record != null) {
+                            closeVideo(record, close.result, close.failure, close.reasonIfNeverStopped, close.readability)
+                            synchronized(lock) { unsavedCloses.remove(sessionId, close) }
+                        } else {
+                            // The record is already terminal or closed on disk: this close is superseded.
+                            synchronized(lock) { unsavedCloses.remove(sessionId, close) }
+                        }
                     }
                 }
             } catch (exception: Exception) {
@@ -1226,13 +1238,20 @@ class SessionController internal constructor(
                     ) {
                         var savedTimeout = false
                         synchronized(sessionIoLock(record.sessionId)) {
-                            synchronized(lock) { finalizingSinceElapsedMs.remove(record.sessionId) }
                             val fresh = readEffectiveRecord(record.sessionId) ?: return@forEach
+                            val stoppedFresh = withUnsavedStop(fresh)
+                            // Timeout takes ownership of this close. Retire the exact superseded close and stop
+                            // before saving INCOMPLETE so no queued retry can run closeVideo or write FINALIZING.
+                            synchronized(lock) {
+                                unsavedCloses.remove(record.sessionId, pendingClose)
+                                unsavedStops.remove(record.sessionId)
+                                finalizingSinceElapsedMs.remove(record.sessionId)
+                            }
                             if (fresh.state == SessionState.RECORDING) {
-                                val timedOut = withUnsavedStop(fresh).copy(
+                                val timedOut = stoppedFresh.copy(
                                     state = SessionState.INCOMPLETE,
-                                    stopReason = fresh.stopReason ?: pendingClose.reasonIfNeverStopped,
-                                    detail = pendingClose.failure ?: fresh.detail,
+                                    stopReason = stoppedFresh.stopReason ?: pendingClose.reasonIfNeverStopped,
+                                    detail = pendingClose.failure ?: stoppedFresh.detail,
                                     reportFailure = REPORT_TIMEOUT_DETAIL,
                                 )
                                 saveOrOverlay(timedOut)
