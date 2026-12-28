@@ -137,7 +137,7 @@ internal object VideoValidation {
             } catch (exception: IllegalArgumentException) {
                 // A single sample larger than the default buffer: retry once with the maximum bounded buffer.
                 if (retriedWithMaxBuffer || bufferCapacity >= MAX_SAMPLE_BUFFER_BYTES) {
-                    return VideoValidationResult.Invalid("A sample exceeds the maximum readable buffer.")
+                    return VideoValidationResult.Inconclusive("A sample exceeds the maximum readable buffer.")
                 }
                 retriedWithMaxBuffer = true
                 bufferCapacity = MAX_SAMPLE_BUFFER_BYTES
@@ -150,7 +150,7 @@ internal object VideoValidation {
                     buffer.clear()
                     extractor.readSampleData(buffer, 0)
                 } catch (second: IllegalArgumentException) {
-                    return VideoValidationResult.Invalid("Sample still unreadable with maximum buffer.")
+                    return VideoValidationResult.Inconclusive("Sample still could not be read within the maximum buffer.")
                 } catch (oom: OutOfMemoryError) {
                     return VideoValidationResult.Inconclusive("Out of memory reading sample.")
                 } catch (second: Exception) {

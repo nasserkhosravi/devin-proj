@@ -259,6 +259,55 @@ class VideoValidationTest {
         assertTrue("Legacy unknown size must accept a clean full read", VideoValidation.hasVideoTrack(file, 0L, 0))
         assertEquals("Extractor must be released on every validation path", ControllableMediaExtractorShadow.opened.get(), ControllableMediaExtractorShadow.released.get())
     }
+
+    // --- Focused fix 4: Maximum sample buffer exhaustion is a resource limit (Inconclusive) ---
+
+    @Test
+    fun `returns inconclusive when initial max sample buffer cannot read a sample`() {
+        val maxBuffer = 16 * 1024 * 1024
+        val file = nonEmptyFile("initial-max-buffer.mp4", 2048)
+        ControllableMediaExtractorShadow.tracks = listOf(
+            videoFormat().apply { setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, maxBuffer) },
+        )
+        val seenCapacities = ArrayList<Int>()
+        ControllableMediaExtractorShadow.sampleBehavior = { buffer ->
+            seenCapacities.add(buffer.capacity())
+            throw IllegalArgumentException("Sample exceeds 16 MiB ceiling")
+        }
+
+        val outcome = VideoValidation.validate(file, file.length(), 1)
+        assertTrue("Exhausting initial max buffer must be Inconclusive, was $outcome", outcome is VideoValidationResult.Inconclusive)
+        assertEquals("Must not resize or retry when already at max buffer", listOf(maxBuffer), seenCapacities)
+        assertEquals(1, ControllableMediaExtractorShadow.released.get())
+    }
+
+    @Test
+    fun `returns inconclusive when sample remains unreadable after resizing to max buffer`() {
+        val maxBuffer = 16 * 1024 * 1024
+        val file = nonEmptyFile("resized-max-buffer.mp4", 2048)
+        ControllableMediaExtractorShadow.tracks = listOf(videoFormat())
+        val seenCapacities = ArrayList<Int>()
+        ControllableMediaExtractorShadow.sampleBehavior = { buffer ->
+            seenCapacities.add(buffer.capacity())
+            throw IllegalArgumentException("Sample exceeds buffer capacity ${buffer.capacity()}")
+        }
+
+        val outcome = VideoValidation.validate(file, file.length(), 1)
+        assertTrue("Exhausting resized max buffer must be Inconclusive, was $outcome", outcome is VideoValidationResult.Inconclusive)
+        assertEquals("Must retry exactly once at the 16 MiB cap", listOf(4 * 1024 * 1024, maxBuffer), seenCapacities)
+        assertEquals(1, ControllableMediaExtractorShadow.released.get())
+    }
+
+    @Test
+    fun `returns invalid for proven truncation as negative control`() {
+        val file = nonEmptyFile("proven-truncated.mp4", 2048)
+        ControllableMediaExtractorShadow.tracks = listOf(videoFormat())
+        ControllableMediaExtractorShadow.sampleBehavior = { -1 }
+
+        val outcome = VideoValidation.validate(file, file.length(), 1)
+        assertTrue("Empty/truncated sample sequence must remain Invalid, was $outcome", outcome is VideoValidationResult.Invalid)
+        assertEquals(1, ControllableMediaExtractorShadow.released.get())
+    }
 }
 
 @Implements(MediaExtractor::class)

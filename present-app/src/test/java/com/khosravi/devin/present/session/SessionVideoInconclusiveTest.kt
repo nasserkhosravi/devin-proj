@@ -448,6 +448,73 @@ class SessionVideoInconclusiveTest {
         assertTrue(zipFile.isFile)
     }
 
+    @Test
+    fun `max sample buffer exhaustion during export preserves bytes and metadata until retry succeeds`() {
+        val cursor = AtomicInteger(0)
+        var lastOpened = -1
+        fun resetCursorIfNewExtractor() {
+            val currentOpened = ControllableMediaExtractorShadow.opened.get()
+            if (currentOpened != lastOpened) {
+                lastOpened = currentOpened
+                cursor.set(0)
+            }
+        }
+        ControllableMediaExtractorShadow.tracks = listOf(
+            MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, 1080, 1920),
+        )
+        ControllableMediaExtractorShadow.sampleBehavior = { buffer ->
+            resetCursorIfNewExtractor()
+            buffer.put(ByteArray(64))
+            64
+        }
+        ControllableMediaExtractorShadow.advanceBehavior = {
+            cursor.incrementAndGet() < 30
+        }
+        ControllableMediaExtractorShadow.sampleTimeSupplier = {
+            if (cursor.get() < 30) cursor.get() * 33_333L else -1L
+        }
+
+        val (controller, sessionId, bytes) = finishWithOutcome(VideoValidationResult.Valid, useInjectedOutcome = false)
+        val ready = await { store.load(sessionId)?.takeIf { it.state == SessionState.READY } }
+        assertEquals(SessionState.READY, ready.state)
+
+        // Simulate hitting the 16 MiB sample buffer ceiling after resizing during a destructive export call.
+        val seenCapacities = ArrayList<Int>()
+        ControllableMediaExtractorShadow.sampleBehavior = { buffer ->
+            seenCapacities.add(buffer.capacity())
+            throw IllegalArgumentException("Sample exceeds buffer capacity ${buffer.capacity()}")
+        }
+        var exportError: SessionExportException? = null
+        try {
+            controller.sharePackage(ready)
+        } catch (exception: SessionExportException) {
+            exportError = exception
+        }
+        assertNotNull("Export must fail when sample buffer ceiling is exhausted", exportError)
+        assertEquals(listOf(4 * 1024 * 1024, 16 * 1024 * 1024), seenCapacities)
+        assertTrue("Video bytes must be preserved on buffer exhaustion", store.videoFile(sessionId).isFile && store.videoFile(sessionId).readBytes().contentEquals(bytes))
+        val afterFailedExport = store.load(sessionId)!!
+        assertEquals("Metadata byte count must not be zeroed", bytes.size.toLong(), afterFailedExport.videoSizeBytes)
+        assertEquals("Frame count must not be zeroed", 30, afterFailedExport.frameCount)
+        assertFalse("No ZIP may be produced when validation is inconclusive", store.tmpZipExists(sessionId))
+
+        // Later successful retry allows sharing the complete package with screen.mp4.
+        lastOpened = -1
+        ControllableMediaExtractorShadow.sampleBehavior = { buffer ->
+            resetCursorIfNewExtractor()
+            buffer.put(ByteArray(64))
+            64
+        }
+        controller.buildReport(sessionId)
+        scheduler.runAll()
+        val recovered = await { store.load(sessionId)?.takeIf { it.state == SessionState.READY && it.reportFailure == null } }
+        val zipFile = controller.sharePackage(recovered)
+        ZipFile(zipFile).use { zip ->
+            assertEquals(setOf("network.har", "report.json", "screen.mp4"), zip.entries().asSequence().map { it.name }.toSet())
+            assertArrayEquals(bytes, zip.getInputStream(zip.getEntry("screen.mp4")).readBytes())
+        }
+    }
+
     private fun SessionStore.tmpZipExists(sessionId: String): Boolean {
         val tmpDir = app.cacheDir
         return tmpDir.listFiles().orEmpty().any { it.name.contains(sessionId) && it.name.endsWith(".zip") }
