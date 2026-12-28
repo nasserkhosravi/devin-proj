@@ -1184,6 +1184,7 @@ class SessionController internal constructor(
             }
         }
 
+        if (isDeleted(sessionId)) return
         val targetState = reportBuilder.targetEndedStateOf(snapshot)
         val validOrAligned = reportBuilder.hasValidArtifacts(snapshot, expectedState = targetState, knownVideoOutcome = outcome) ||
             reportBuilder.alignReportWith(snapshot)
@@ -1191,25 +1192,27 @@ class SessionController internal constructor(
             completeSession(sessionId, knownVideoOutcome = outcome)
             if (retryExplicitly) notifyChanged()
         } else {
-            val current = synchronized(sessionIoLock(sessionId)) {
-                store.load(sessionId)?.let(::withUnsavedStop)
+            val toBuild = synchronized(sessionIoLock(sessionId)) {
+                val current = readEffectiveRecord(sessionId)?.let(::withUnsavedStop)
                     ?.takeIf { it.state != SessionState.CANCELLED && it.isVideoClosed && !isDeleted(sessionId) }
-            } ?: return
-            val toBuild = clearedVideoCheckMarker(current).copy(state = SessionState.FINALIZING)
-            if (toBuild != current) {
-                synchronized(sessionIoLock(sessionId)) {
+                    ?: return
+                val candidate = clearedVideoCheckMarker(current).copy(state = SessionState.FINALIZING)
+                if (candidate != current) {
                     try {
-                        store.save(toBuild)
+                        store.save(candidate)
                     } catch (exception: Exception) {
                         Log.w(TAG, "Could not persist FINALIZING state of session $sessionId before report build", exception)
                     }
                 }
-            }
-            synchronized(lock) {
-                if (toBuild.waitsOnlyForReport) {
-                    finalizingSinceElapsedMs.putIfAbsent(sessionId, SystemClock.elapsedRealtime())
+                synchronized(lock) {
+                    if (sessionId in deletedSessionIds) return
+                    if (candidate.waitsOnlyForReport) {
+                        finalizingSinceElapsedMs.putIfAbsent(sessionId, SystemClock.elapsedRealtime())
+                    }
                 }
+                candidate
             }
+            if (isDeleted(sessionId)) return
             reportBuilder.buildLater(sessionId, remainingDeliveryWindowMs(toBuild))
             armStaleCheck()
         }

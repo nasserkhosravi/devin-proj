@@ -68,10 +68,12 @@ class SessionOverlayRetryTest {
         store: SessionStore = this.store,
         scheduler: ScheduledExecutorService,
         notifications: SessionNotifications = SessionNotifications(app),
+        videoOutcomeValidator: ((File, Long, Int) -> VideoValidationResult)? = null,
     ) = SessionController(
         app,
         callerResolver = MappedCallers(app, CLIENT_UID to CLIENT),
-        videoValidator = { _, _, _ -> true },
+        videoValidator = if (videoOutcomeValidator == null) { _, _, _ -> true } else null,
+        videoOutcomeValidator = videoOutcomeValidator,
         reportDelayMs = 0L,
         reportLogSource = FakeLogSource(),
         unsavedRetryMs = 50L,
@@ -224,6 +226,234 @@ class SessionOverlayRetryTest {
         assertEquals(SessionState.CANCELLED, restarted.session(sessionId)?.state)
         assertEquals("newer-overlay", restarted.session(sessionId)?.detail)
         assertEquals("newer-overlay", store.load(sessionId)?.detail)
+    }
+
+    // --- Focused fix 3: Prevent report rebuilding from recreating a deleted session ---
+
+    private fun invokeSettleReportOf(controller: SessionController, sessionId: String) {
+        val method = SessionController::class.java.getDeclaredMethod(
+            "settleReportOf",
+            String::class.java,
+            Boolean::class.javaPrimitiveType,
+        ).apply { isAccessible = true }
+        method.invoke(controller, sessionId, true)
+    }
+
+    private fun createClosedDeletableNeedingRebuild(
+        controller: SessionController,
+        requestId: String,
+    ): String {
+        val sessionId = startPendingConsent(controller, requestId)
+        controller.takeForConsent(requestId = null, sessionId = sessionId)
+        controller.onConsentGranted(sessionId)
+        val bytes = ByteArray(128) { (it + 3).toByte() }
+        controller.videoFile(sessionId).writeBytes(bytes)
+        val now = System.currentTimeMillis()
+        // Closed, non-active INCOMPLETE record with valid video but no report.json yet (eligible for rebuild).
+        val closed = store.load(sessionId)!!.copy(
+            state = SessionState.INCOMPLETE,
+            stopReason = StopReason.USER,
+            stopRequestedAtUtcMs = now,
+            frameCount = 12,
+            videoSizeBytes = bytes.size.toLong(),
+            videoClosed = true,
+            reportFailure = null,
+        )
+        store.save(closed)
+        store.reportFile(sessionId).delete()
+        return sessionId
+    }
+
+    @Test
+    fun `delete winning while report rebuild waits never recreates record, folder, report or notification after restart`() {
+        val scheduler = ManualScheduledExecutor()
+        val validationEntered = CountDownLatch(1)
+        val releaseValidation = CountDownLatch(1)
+        val reportedIds = java.util.Collections.synchronizedList(ArrayList<String>())
+        val notifications = object : SessionNotifications(app) {
+            override fun areNotificationsEnabled(): Boolean = true
+            override fun showReport(record: SessionRecord, summary: SessionReportSummary) {
+                reportedIds.add(record.sessionId)
+            }
+        }
+        val controller = newController(
+            store = store,
+            scheduler = scheduler,
+            notifications = notifications,
+            videoOutcomeValidator = { _, _, _ ->
+                if (Thread.currentThread().name == "rebuild-delete-wins") {
+                    validationEntered.countDown()
+                    releaseValidation.await(4, TimeUnit.SECONDS)
+                }
+                VideoValidationResult.Valid
+            },
+        )
+        val sessionId = createClosedDeletableNeedingRebuild(controller, "fix3-delete-wins")
+
+        val rebuildDone = CountDownLatch(1)
+        val rebuildThread = Thread({
+            try {
+                invokeSettleReportOf(controller, sessionId)
+            } finally {
+                rebuildDone.countDown()
+            }
+        }, "rebuild-delete-wins")
+        rebuildThread.start()
+        assertTrue("Rebuild must reach validation outside lock", validationEntered.await(4, TimeUnit.SECONDS))
+
+        assertTrue("Delete must succeed while session is still closed and inactive", controller.delete(sessionId))
+        releaseValidation.countDown()
+        assertTrue("Rebuild must finish cleanly", rebuildDone.await(4, TimeUnit.SECONDS))
+        rebuildThread.join(4_000L)
+
+        scheduler.runAllPendingNow()
+        shadowOf(Looper.getMainLooper()).idle()
+
+        assertNull("Deleted session record must stay absent", store.load(sessionId))
+        assertFalse("Deleted session folder must stay absent", store.sessionDir(sessionId).exists())
+        assertFalse("Deleted report must not be rebuilt", store.reportFile(sessionId).exists())
+        assertTrue("No report notification may fire for a deleted session", reportedIds.isEmpty())
+
+        // Restart against the same directory and verify nothing returns.
+        val restarted = newController(store = store, scheduler = scheduler, notifications = notifications)
+        restarted.recoverInterruptedSessions()
+        scheduler.runAllPendingNow()
+        shadowOf(Looper.getMainLooper()).idle()
+        assertNull(restarted.session(sessionId))
+        assertFalse(store.sessionDir(sessionId).exists())
+        assertFalse(store.reportFile(sessionId).exists())
+        assertTrue(reportedIds.isEmpty())
+    }
+
+    @Test
+    fun `delete racing the finalizing transition in settleReportOf never resurrects a deleted session`() {
+        val reportedIds = java.util.Collections.synchronizedList(ArrayList<String>())
+        val notifications = object : SessionNotifications(app) {
+            override fun areNotificationsEnabled(): Boolean = true
+            override fun showReport(record: SessionRecord, summary: SessionReportSummary) {
+                reportedIds.add(record.sessionId)
+            }
+        }
+        var deleteWinsCount = 0
+        var rebuildWinsCount = 0
+
+        repeat(20) { attempt ->
+            val scheduler = ManualScheduledExecutor()
+            val rebuildLoads = java.util.concurrent.atomic.AtomicInteger(0)
+            val deleteResult = java.util.concurrent.atomic.AtomicReference<Boolean?>(null)
+            val deleteThreadRef = java.util.concurrent.atomic.AtomicReference<Thread?>(null)
+            lateinit var controller: SessionController
+            lateinit var sessionId: String
+            val workerName = "rebuild-race-$attempt"
+
+            val racingStore = object : SessionStore(rootDir) {
+                override fun load(id: String): SessionRecord? {
+                    val result = super.load(id)
+                    if (Thread.currentThread().name == workerName && id == sessionId) {
+                        val hit = rebuildLoads.incrementAndGet()
+                        if (hit == 2) {
+                            // Exactly at settleReportOf's fresh load inside sessionIoLock before FINALIZING save.
+                            val delThread = Thread({
+                                deleteResult.set(controller.delete(sessionId))
+                            }, "delete-race-$attempt")
+                            deleteThreadRef.set(delThread)
+                            delThread.start()
+                            awaitBlockedOnDeleteLock(delThread)
+                        }
+                    }
+                    return result
+                }
+            }
+            controller = newController(
+                store = racingStore,
+                scheduler = scheduler,
+                notifications = notifications,
+            )
+            sessionId = createClosedDeletableNeedingRebuild(controller, "fix3-race-$attempt")
+
+            val rebuildDone = CountDownLatch(1)
+            val rebuildThread = Thread({
+                try {
+                    invokeSettleReportOf(controller, sessionId)
+                } finally {
+                    rebuildDone.countDown()
+                }
+            }, workerName)
+            rebuildThread.start()
+            assertTrue("Rebuild did not finish on attempt $attempt", rebuildDone.await(5, TimeUnit.SECONDS))
+            rebuildThread.join(5_000L)
+            val delThread = deleteThreadRef.get()
+            assertTrue("Delete thread never started on attempt $attempt", delThread != null)
+            delThread!!.join(5_000L)
+            val deleted = deleteResult.get()!!
+
+            scheduler.runAllPendingNow()
+            shadowOf(Looper.getMainLooper()).idle()
+
+            if (deleted) {
+                deleteWinsCount++
+                assertNull("Attempt $attempt: deleted session.json was recreated", store.load(sessionId))
+                assertFalse("Attempt $attempt: deleted session folder was recreated", store.sessionDir(sessionId).exists())
+                assertFalse("Attempt $attempt: report.json was recreated for deleted session", store.reportFile(sessionId).exists())
+                assertFalse("Attempt $attempt: notification fired for deleted session", sessionId in reportedIds)
+                val restarted = newController(store = store, scheduler = scheduler, notifications = notifications)
+                restarted.recoverInterruptedSessions()
+                scheduler.runAllPendingNow()
+                shadowOf(Looper.getMainLooper()).idle()
+                assertNull("Attempt $attempt: deleted session returned after restart", restarted.session(sessionId))
+                assertFalse(store.sessionDir(sessionId).exists())
+            } else {
+                rebuildWinsCount++
+                val current = store.load(sessionId)
+                assertTrue(
+                    "Attempt $attempt: delete returning false must mean rebuild moved session to active FINALIZING (or finished), was ${current?.state}",
+                    current != null && (current.state == SessionState.FINALIZING || current.state == SessionState.READY || current.state == SessionState.INCOMPLETE),
+                )
+                // Clean up winner session so next attempt starts with no active session.
+                if (current?.state == SessionState.FINALIZING) {
+                    store.save(current.copy(state = SessionState.INCOMPLETE))
+                }
+                assertTrue(controller.delete(sessionId))
+            }
+        }
+        assertTrue("Expected at least one ordering to be exercised (deleteWins=$deleteWinsCount, rebuildWins=$rebuildWinsCount)", deleteWinsCount + rebuildWinsCount == 20)
+    }
+
+    @Test
+    fun `normal report rebuild of a closed incomplete session still succeeds`() {
+        val scheduler = ManualScheduledExecutor()
+        val reportedIds = java.util.Collections.synchronizedList(ArrayList<String>())
+        val notifications = object : SessionNotifications(app) {
+            override fun areNotificationsEnabled(): Boolean = true
+            override fun showReport(record: SessionRecord, summary: SessionReportSummary) {
+                reportedIds.add(record.sessionId)
+            }
+        }
+        val controller = newController(store = store, scheduler = scheduler, notifications = notifications)
+        val sessionId = createClosedDeletableNeedingRebuild(controller, "fix3-normal-rebuild")
+
+        invokeSettleReportOf(controller, sessionId)
+        val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
+        while (System.nanoTime() < deadline) {
+            scheduler.runAllPendingNow()
+            shadowOf(Looper.getMainLooper()).idle()
+            if (store.load(sessionId)?.state == SessionState.READY && store.reportFile(sessionId).isFile) break
+            Thread.sleep(10L)
+        }
+
+        assertEquals(SessionState.READY, store.load(sessionId)?.state)
+        assertTrue("Rebuilt report.json must exist", store.reportFile(sessionId).isFile)
+        assertTrue("Rebuilt network.har must exist", store.harFile(sessionId).isFile)
+        assertTrue(sessionId in reportedIds)
+    }
+
+    private fun awaitBlockedOnDeleteLock(thread: Thread) {
+        val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
+        while (System.nanoTime() < deadline) {
+            if (thread.state == Thread.State.BLOCKED) return
+            Thread.sleep(2L)
+        }
+        throw AssertionError("Delete thread never blocked on sessionIoLock; state=${thread.state}")
     }
 
     private fun awaitBlockedOnLock(thread: Thread) {
