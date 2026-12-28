@@ -66,8 +66,85 @@ abstract class SessionConsentActivity : BaseActivity() {
 
     /** Monotonic token: only the latest acquisition/lookup may touch this activity instance. */
     private var acquisitionGeneration = 0L
+    private var newIntentGeneration = 0L
     private var pendingRestoredSessionId: String? = null
+    private var restoredPromptSessionId: String? = null
+    private var earlyConsentResult: EarlyConsentResult? = null
+    private var activeAcquisition: PendingAcquisition? = null
     private var disposed = false
+
+    private data class EarlyConsentResult(
+        val sessionId: String,
+        val resultCode: Int,
+        val data: Intent?,
+    )
+
+    /**
+     * Owns one in-flight consent acquisition so a configuration change hands it to the recreated
+     * screen without re-taking the request, while real dismissal/replacement cancels the orphan.
+     */
+    private class PendingAcquisition(
+        val requestId: String?,
+        private val onOrphaned: (SessionRecord) -> Unit,
+    ) {
+        var resolved = false
+            private set
+        var delivered = false
+            private set
+        var cancelled = false
+            private set
+        private var released = false
+        private var result: SessionRecord? = null
+        private var onResolved: ((SessionRecord?) -> Unit)? = null
+
+        fun attach(cb: (SessionRecord?) -> Unit, post: (() -> Unit) -> Unit) {
+            if (cancelled || delivered) return
+            onResolved = cb
+            if (resolved) {
+                val value = result
+                post {
+                    if (!cancelled && !delivered && onResolved === cb) {
+                        delivered = true
+                        onResolved = null
+                        cb(value)
+                    }
+                }
+            }
+        }
+
+        fun detach() {
+            onResolved = null
+        }
+
+        fun complete(taken: SessionRecord?) {
+            if (delivered) return
+            if (cancelled) {
+                if (taken != null && !released) {
+                    released = true
+                    onOrphaned(taken)
+                }
+                return
+            }
+            resolved = true
+            result = taken
+            val cb = onResolved ?: return
+            delivered = true
+            onResolved = null
+            cb(taken)
+        }
+
+        fun cancel() {
+            if (cancelled || delivered) return
+            cancelled = true
+            onResolved = null
+            val taken = result
+            result = null
+            if (resolved && taken != null && !released) {
+                released = true
+                onOrphaned(taken)
+            }
+        }
+    }
 
     // Leaving the screen before Android's prompt opens gives the session back. While the prompt
     // is open, back does nothing here: the prompt is Android's, and its answer ends this screen.
@@ -120,31 +197,82 @@ abstract class SessionConsentActivity : BaseActivity() {
         return true
     }
 
+    /** Whether [newIntent] repeats the request this screen is currently acquiring or displaying. */
+    protected open fun isDuplicateOfCurrentIntent(newIntent: Intent): Boolean = false
+
+    /** Called on the live screen when acquisition yields no usable session before finishing. */
+    protected open fun onSessionUnavailable() {}
+
+    protected fun currentRequestId(): String? =
+        record?.requestId ?: activeAcquisition?.requestId ?: intent?.getStringExtra(SessionContract.KEY_REQUEST_ID)?.takeIf { it.isNotBlank() }
+
+    private fun clearEarlyConsentResult() {
+        earlyConsentResult = null
+        restoredPromptSessionId = null
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         val generation = ++acquisitionGeneration
         val restoredId = savedInstanceState?.getString(STATE_SESSION_ID)
+        @Suppress("DEPRECATION")
+        val retained = (lastCustomNonConfigurationInstance as? PendingAcquisition)
+            ?.takeIf { !it.delivered && !it.cancelled }
         pendingRestoredSessionId = restoredId
         if (restoredId != null) {
+            retained?.cancel()
+            val restoredWaiting = savedInstanceState.getBoolean(STATE_WAITING_FOR_CONSENT)
+            restoredPromptSessionId = if (restoredWaiting) restoredId else null
+            waitingForConsent = restoredWaiting
             loadingSession = true
             controller.isPendingConsentAsync(restoredId) { current ->
-                if (disposed || generation != acquisitionGeneration) return@isPendingConsentAsync
+                if (disposed || generation != acquisitionGeneration) {
+                    clearEarlyConsentResult()
+                    return@isPendingConsentAsync
+                }
                 loadingSession = false
-                if (current == null) {
+                if (current == null || current.sessionId != restoredId) {
+                    clearEarlyConsentResult()
+                    pendingRestoredSessionId = null
                     finish()
                     return@isPendingConsentAsync
                 }
                 pendingRestoredSessionId = null
                 record = current
-                waitingForConsent = savedInstanceState.getBoolean(STATE_WAITING_FOR_CONSENT)
+                waitingForConsent = restoredWaiting
                 if (waitingForConsent) openedPromptForSessionId = current.sessionId
                 appLabel = clientLabel(current.clientPackage)
+                val early = earlyConsentResult
+                clearEarlyConsentResult()
+                if (early != null && early.sessionId == current.sessionId && openedPromptForSessionId == current.sessionId) {
+                    onConsentResult(early.resultCode, early.data)
+                }
             }
-        } else if (takeSessionAsync(intent) { taken -> onAsyncSessionTaken(generation, taken) }) {
+        } else if (retained != null) {
+            activeAcquisition = retained
             loadingSession = true
+            retained.attach(
+                cb = { taken -> onAsyncSessionTaken(generation, taken) },
+                post = controller::postToMain,
+            )
         } else {
-            loadingSession = false
-            finish()
+            val acq = PendingAcquisition(
+                requestId = intent?.getStringExtra(SessionContract.KEY_REQUEST_ID)?.takeIf { it.isNotBlank() },
+                onOrphaned = { orphan -> controller.cancelPendingConsentAsync(orphan.sessionId) },
+            )
+            activeAcquisition = acq
+            acq.attach(
+                cb = { taken -> onAsyncSessionTaken(generation, taken) },
+                post = controller::postToMain,
+            )
+            if (takeSessionAsync(intent) { taken -> acq.complete(taken) }) {
+                loadingSession = !acq.delivered
+            } else {
+                acq.cancel()
+                activeAcquisition = null
+                loadingSession = false
+                finish()
+            }
         }
         refreshNotificationState()
         onBackPressedDispatcher.addCallback(this, leaveScreenCallback)
@@ -163,6 +291,16 @@ abstract class SessionConsentActivity : BaseActivity() {
         }
     }
 
+    @Deprecated("Retains an in-flight consent acquisition across configuration changes without re-taking the request.")
+    override fun onRetainCustomNonConfigurationInstance(): Any? {
+        val acq = activeAcquisition
+        if (acq != null && !acq.delivered && !acq.cancelled) {
+            acq.detach()
+            return acq
+        }
+        return super.onRetainCustomNonConfigurationInstance()
+    }
+
     private fun onAsyncSessionTaken(generation: Long, taken: SessionRecord?) {
         // A callback from an older or superseded acquisition must never touch the newer request.
         // Note: the activity's own async take is what claimed `taken` (consentShownAtUtcMs was
@@ -172,8 +310,10 @@ abstract class SessionConsentActivity : BaseActivity() {
             if (taken != null) releaseOrphanedTake(taken)
             return
         }
+        activeAcquisition = null
         loadingSession = false
         if (taken == null) {
+            onSessionUnavailable()
             finish()
             return
         }
@@ -199,6 +339,17 @@ abstract class SessionConsentActivity : BaseActivity() {
     override fun onDestroy() {
         disposed = true
         acquisitionGeneration++
+        newIntentGeneration++
+        clearEarlyConsentResult()
+        val acq = activeAcquisition
+        activeAcquisition = null
+        if (acq != null) {
+            if (isChangingConfigurations) {
+                acq.detach()
+            } else {
+                acq.cancel()
+            }
+        }
         super.onDestroy()
     }
 
@@ -223,20 +374,41 @@ abstract class SessionConsentActivity : BaseActivity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         val currentSessionId = record?.sessionId ?: pendingRestoredSessionId
-        val generation = ++acquisitionGeneration
+        val acquisitionInFlight = activeAcquisition?.let { !it.delivered && !it.cancelled } == true
+        if (currentSessionId == null && acquisitionInFlight) {
+            if (isDuplicateOfCurrentIntent(intent)) return
+            acquisitionGeneration++
+            newIntentGeneration++
+            clearEarlyConsentResult()
+            val abandoned = activeAcquisition
+            activeAcquisition = null
+            abandoned?.cancel()
+            loadingSession = false
+            finish()
+            startActivity(intent)
+            return
+        }
+        val intentGeneration = ++newIntentGeneration
         controller.evaluateNewIntentAsync(currentSessionId, intent) { decision ->
-            if (disposed || isFinishing || isDestroyed || generation != acquisitionGeneration) return@evaluateNewIntentAsync
+            if (disposed || isFinishing || isDestroyed || intentGeneration != newIntentGeneration) return@evaluateNewIntentAsync
             when (decision) {
                 is SessionController.ConsentIntentDecision.KeepCurrent -> {
-                    // Current session is still waiting for consent: keep it, ignore duplicate/stale intents.
+                    // Current session is still waiting for consent: keep it and do not invalidate in-flight restoration.
                 }
                 is SessionController.ConsentIntentDecision.Replace -> {
-                    // If an acquisition was still in flight for a session that never landed, release it safely.
+                    acquisitionGeneration++
+                    clearEarlyConsentResult()
+                    val abandoned = activeAcquisition
+                    activeAcquisition = null
+                    abandoned?.cancel()
                     val pendingRecord = record
                     record = null
+                    val pendingRestoredId = pendingRestoredSessionId
                     pendingRestoredSessionId = null
                     if (pendingRecord != null && pendingRecord.consentShownAtUtcMs != null) {
                         releaseOrphanedTake(pendingRecord)
+                    } else if (pendingRestoredId != null) {
+                        controller.cancelPendingConsentAsync(pendingRestoredId)
                     }
                     finish()
                     startActivity(decision.intent)
@@ -261,10 +433,24 @@ abstract class SessionConsentActivity : BaseActivity() {
     }
 
     private fun onConsentResult(resultCode: Int, data: Intent?) {
+        // An answer can arrive after recreation before isPendingConsentAsync finishes restoring
+        // `record` and `openedPromptForSessionId`. Retain it in memory only for the matching
+        // outstanding prompt so it is consumed exactly once after pending state is verified.
+        if (openedPromptForSessionId == null &&
+            pendingRestoredSessionId != null &&
+            restoredPromptSessionId == pendingRestoredSessionId
+        ) {
+            if (earlyConsentResult == null) {
+                earlyConsentResult = EarlyConsentResult(
+                    sessionId = restoredPromptSessionId!!,
+                    resultCode = resultCode,
+                    data = data,
+                )
+            }
+            return
+        }
         // Ignore answers when this screen no longer tracks a prompt (e.g. after stepping aside for a
-        // new intent, or after cancel). A recreated screen restores openedPromptForSessionId once its
-        // async lookup lands; an answer arriving before that is ignored and the session is left for its
-        // own consent timeout or explicit close, never cancelling a different/newer request.
+        // new intent, or after cancel), never cancelling a different/newer request.
         if (openedPromptForSessionId == null || openedPromptForSessionId != record?.sessionId) {
             if (record == null) finish()
             return
@@ -303,11 +489,19 @@ abstract class SessionConsentActivity : BaseActivity() {
     private fun cancel() {
         loadingSession = false
         acquisitionGeneration++
+        newIntentGeneration++
+        clearEarlyConsentResult()
+        val abandoned = activeAcquisition
+        activeAcquisition = null
+        abandoned?.cancel()
         val toRelease = record
         record = null
+        val toReleasePendingId = pendingRestoredSessionId
         pendingRestoredSessionId = null
         if (toRelease != null) {
             controller.requestStopAsync(toRelease.sessionId, StopReason.USER)
+        } else if (toReleasePendingId != null) {
+            controller.cancelPendingConsentAsync(toReleasePendingId)
         }
         finish()
     }
@@ -369,18 +563,24 @@ abstract class SessionConsentActivity : BaseActivity() {
  */
 class SessionRequestActivity : SessionConsentActivity() {
 
+    override fun isDuplicateOfCurrentIntent(newIntent: Intent): Boolean {
+        val currentId = currentRequestId()
+        val incomingId = newIntent.getStringExtra(SessionContract.KEY_REQUEST_ID)?.takeIf { it.isNotBlank() }
+        return currentId != null && currentId == incomingId
+    }
+
+    override fun onSessionUnavailable() {
+        // Nothing is left to ask consent for: the request is unknown, was already used, or expired.
+        Toast.makeText(this, R.string.session_request_unavailable, Toast.LENGTH_LONG).show()
+    }
+
     override fun takeSessionAsync(intent: Intent?, onResolved: (SessionRecord?) -> Unit): Boolean {
         val requestId = intent?.getStringExtra(SessionContract.KEY_REQUEST_ID)?.takeIf { it.isNotBlank() }
         if (requestId == null) {
-            Toast.makeText(this, R.string.session_request_unavailable, Toast.LENGTH_LONG).show()
             onResolved(null)
             return true
         }
         controller.takeForConsentAsync(requestId = requestId, sessionId = null) { taken ->
-            if (taken == null) {
-                // Nothing is left to ask consent for: the request is unknown, was already used, or expired.
-                Toast.makeText(this, R.string.session_request_unavailable, Toast.LENGTH_LONG).show()
-            }
             onResolved(taken)
         }
         return true

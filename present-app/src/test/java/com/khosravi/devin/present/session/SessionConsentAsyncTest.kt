@@ -69,6 +69,7 @@ class SessionConsentAsyncTest {
             private set
         val mainThreadLoadCount = AtomicInteger(0)
         @Volatile var measureMainIo = true
+        @Volatile var onAfterClaimSaved: ((SessionRecord) -> Unit)? = null
 
         fun resetLatches() {
             loadEntered = CountDownLatch(1)
@@ -76,8 +77,8 @@ class SessionConsentAsyncTest {
         }
 
         override fun loadAll(): List<SessionRecord> {
-            if (blockLoads.get()) {
-                recordMainHit()
+            recordMainHit()
+            if (blockLoads.get() && Thread.currentThread().name == "DevinSessionStoreRead") {
                 loadEntered.countDown()
                 releaseLoad.await(4, TimeUnit.SECONDS)
             }
@@ -87,6 +88,9 @@ class SessionConsentAsyncTest {
         override fun save(record: SessionRecord) {
             recordMainHit()
             super.save(record)
+            if (record.consentShownAtUtcMs != null) {
+                onAfterClaimSaved?.invoke(record)
+            }
         }
 
         @Volatile var firstMainStack: String? = null
@@ -522,5 +526,367 @@ class SessionConsentAsyncTest {
         assertFalse("Screen must not finish from stale onNewIntent decision", screen.get().isFinishing)
         assertNull("Stale onNewIntent must not open a replacement screen", shadowOf(screen.get()).peekNextStartedActivity())
         assertEquals(SessionState.PENDING_CONSENT, controller.session(firstId)?.state)
+    }
+
+    private fun invokeOnConsentResult(activity: Activity, resultCode: Int, data: Intent?) {
+        val method = SessionConsentActivity::class.java.getDeclaredMethod(
+            "onConsentResult",
+            Int::class.javaPrimitiveType,
+            Intent::class.java,
+        )
+        method.isAccessible = true
+        method.invoke(activity, resultCode, data)
+    }
+
+    private fun loadingSessionOf(activity: Activity): Boolean {
+        val field = SessionConsentActivity::class.java.getDeclaredField("loadingSession\$delegate")
+        field.isAccessible = true
+        @Suppress("UNCHECKED_CAST")
+        val state = field.get(activity) as androidx.compose.runtime.MutableState<Boolean>
+        return state.value
+    }
+
+    private fun recordOf(activity: Activity): SessionRecord? {
+        val field = SessionConsentActivity::class.java.getDeclaredField("record\$delegate")
+        field.isAccessible = true
+        @Suppress("UNCHECKED_CAST")
+        val state = field.get(activity) as androidx.compose.runtime.MutableState<SessionRecord?>
+        return state.value
+    }
+
+    private fun flushStoreReader() {
+        val done = CountDownLatch(1)
+        controller.runStoreWorkAsync { done.countDown() }
+        assertTrue("storeReader did not drain in time", done.await(4, TimeUnit.SECONDS))
+        idleMain()
+    }
+
+    private fun drainStartedServices(): List<Intent> {
+        val list = ArrayList<Intent>()
+        while (true) {
+            val next = shadowOf(app).nextStartedService ?: break
+            list.add(next)
+        }
+        return list
+    }
+
+    // --- Focused fix 1: Preserve early Android consent result during restoration ---
+
+    @Test
+    fun `early consent grant delivered before restored lookup completes starts recording once without opening a second prompt`() {
+        val blockingStore = BlockingStore()
+        controller = installController(store = blockingStore)
+        val sessionId = startShake("req-early-grant")
+        blockingStore.mainThreadLoadCount.set(0)
+
+        val screen = buildRequestScreen("req-early-grant")
+        assertTrue(awaitMain { shadowOf(screen.get()).peekNextStartedActivityForResult() != null })
+        clearStartedActivities()
+        drainStartedServices()
+
+        blockingStore.resetLatches()
+        blockingStore.blockLoads.set(true)
+        screen.recreate()
+        assertTrue("Restored lookup must enter background reader", blockingStore.loadEntered.await(2, TimeUnit.SECONDS))
+
+        // Deliver the Android prompt grant BEFORE the restored lookup returns.
+        invokeOnConsentResult(screen.get(), Activity.RESULT_OK, Intent())
+        assertFalse("Activity must retain early result instead of finishing prematurely", screen.get().isFinishing)
+        assertNull("No second prompt may be opened", shadowOf(screen.get()).peekNextStartedActivityForResult())
+
+        blockingStore.releaseLoad.countDown()
+        blockingStore.blockLoads.set(false)
+        assertTrue(
+            "Early grant must transition session to RECORDING",
+            awaitMain { backingStore.load(sessionId)?.state == SessionState.RECORDING && screen.get().isFinishing },
+        )
+
+        val services = drainStartedServices()
+        assertEquals("RecordingService must be started exactly once", 1, services.size)
+        assertEquals(RecordingService::class.java.name, services.single().component?.className)
+        assertNull("No second prompt may be opened after early grant", shadowOf(screen.get()).peekNextStartedActivityForResult())
+        assertEquals(0, blockingStore.mainThreadLoadCount.get())
+    }
+
+    @Test
+    fun `early consent denial delivered before restored lookup completes cancels matching session without opening a second prompt`() {
+        val blockingStore = BlockingStore()
+        controller = installController(store = blockingStore)
+        val sessionId = startShake("req-early-deny")
+        blockingStore.mainThreadLoadCount.set(0)
+
+        val screen = buildRequestScreen("req-early-deny")
+        assertTrue(awaitMain { shadowOf(screen.get()).peekNextStartedActivityForResult() != null })
+        clearStartedActivities()
+        drainStartedServices()
+
+        blockingStore.resetLatches()
+        blockingStore.blockLoads.set(true)
+        screen.recreate()
+        assertTrue("Restored lookup must enter background reader", blockingStore.loadEntered.await(2, TimeUnit.SECONDS))
+
+        invokeOnConsentResult(screen.get(), Activity.RESULT_CANCELED, null)
+        assertFalse("Activity must wait for session validation before acting on early denial", screen.get().isFinishing)
+        assertNull("No second prompt may be opened", shadowOf(screen.get()).peekNextStartedActivityForResult())
+
+        blockingStore.releaseLoad.countDown()
+        blockingStore.blockLoads.set(false)
+        assertTrue(
+            "Early denial must cancel the matching session as CONSENT_DENIED",
+            awaitMain { backingStore.load(sessionId)?.state == SessionState.CANCELLED && screen.get().isFinishing },
+        )
+        assertEquals(StopReason.CONSENT_DENIED, backingStore.load(sessionId)?.stopReason)
+        assertTrue("Early denial must never start RecordingService", drainStartedServices().isEmpty())
+        assertNull("No second prompt may be opened after early denial", shadowOf(screen.get()).peekNextStartedActivityForResult())
+        assertEquals(0, blockingStore.mainThreadLoadCount.get())
+    }
+
+    @Test
+    fun `early consent result is cleared on invalid restoration and replacement and never acts on a different session`() {
+        val blockingStore = BlockingStore()
+        controller = installController(store = blockingStore)
+        val sessionA = startShake("req-early-invalid")
+
+        val screenA = buildRequestScreen("req-early-invalid")
+        assertTrue(awaitMain { shadowOf(screenA.get()).peekNextStartedActivityForResult() != null })
+        clearStartedActivities()
+        drainStartedServices()
+
+        // Part A: early grant arrives, then sessionA ends externally before restored lookup finishes.
+        blockingStore.resetLatches()
+        blockingStore.blockLoads.set(true)
+        screenA.recreate()
+        assertTrue(blockingStore.loadEntered.await(2, TimeUnit.SECONDS))
+        invokeOnConsentResult(screenA.get(), Activity.RESULT_OK, Intent())
+
+        // Cancel sessionA on disk directly so the restored lookup sees null (invalid restoration).
+        val endedA = backingStore.load(sessionA)!!.copy(state = SessionState.CANCELLED, stopReason = StopReason.EXPIRED)
+        backingStore.save(endedA)
+        blockingStore.releaseLoad.countDown()
+        blockingStore.blockLoads.set(false)
+        assertTrue(awaitMain { screenA.get().isFinishing })
+        flushStoreReader()
+        assertEquals(SessionState.CANCELLED, backingStore.load(sessionA)?.state)
+        assertEquals(StopReason.EXPIRED, backingStore.load(sessionA)?.stopReason)
+        assertTrue("Invalid restoration must never start RecordingService", drainStartedServices().isEmpty())
+
+        // Part B: early denial arrives for sessionB while lookup is blocked, then sessionB is replaced by sessionC.
+        val sessionB = startShake("req-early-b")
+        val screenB = buildRequestScreen("req-early-b")
+        assertTrue(awaitMain { shadowOf(screenB.get()).peekNextStartedActivityForResult() != null })
+        clearStartedActivities()
+        drainStartedServices()
+
+        blockingStore.resetLatches()
+        blockingStore.blockLoads.set(true)
+        screenB.recreate()
+        assertTrue(blockingStore.loadEntered.await(2, TimeUnit.SECONDS))
+        invokeOnConsentResult(screenB.get(), Activity.RESULT_CANCELED, null)
+
+        // End sessionB and start replacement sessionC, then deliver onNewIntent(req-early-c) to screenB.
+        backingStore.save(backingStore.load(sessionB)!!.copy(state = SessionState.CANCELLED, stopReason = StopReason.EXPIRED))
+        val sessionC = startShake("req-early-c")
+        screenB.newIntent(Intent(app, SessionRequestActivity::class.java).putExtra(KEY_REQUEST_ID, "req-early-c"))
+
+        blockingStore.releaseLoad.countDown()
+        blockingStore.blockLoads.set(false)
+        assertTrue(awaitMain { screenB.get().isFinishing })
+        flushStoreReader()
+
+        assertEquals("Replacement session C must remain PENDING_CONSENT untouched by B's early denial", SessionState.PENDING_CONSENT, backingStore.load(sessionC)?.state)
+        assertEquals(StopReason.EXPIRED, backingStore.load(sessionB)?.stopReason)
+        assertTrue(drainStartedServices().isEmpty())
+    }
+
+    // --- Focused fix 2: Keep in-flight acquisition alive across recreation and duplicate intents ---
+
+    @Test
+    fun `rotating after worker claims request but before UI callback arrives preserves ownership and opens exactly one prompt`() {
+        val blockingStore = BlockingStore()
+        controller = installController(store = blockingStore)
+        val sessionId = startShake("req-rot-claim")
+        blockingStore.mainThreadLoadCount.set(0)
+
+        val claimSaved = CountDownLatch(1)
+        val releaseCallback = CountDownLatch(1)
+        val claimSaveCount = AtomicInteger(0)
+        blockingStore.onAfterClaimSaved = { saved ->
+            if (saved.sessionId == sessionId && claimSaveCount.incrementAndGet() == 1) {
+                claimSaved.countDown()
+                releaseCallback.await(4, TimeUnit.SECONDS)
+            }
+        }
+
+        val screen = buildRequestScreen("req-rot-claim")
+        assertTrue("Worker must have persisted consentShownAtUtcMs before rotation", claimSaved.await(2, TimeUnit.SECONDS))
+        assertNull("Prompt must not have opened yet before callback reaches UI", shadowOf(screen.get()).peekNextStartedActivityForResult())
+
+        // Recreate while worker already claimed the request on disk but before UI callback arrived.
+        screen.recreate()
+        releaseCallback.countDown()
+        flushStoreReader()
+
+        assertTrue(
+            "Recreated screen must open exactly one prompt for the already-claimed request",
+            awaitMain { shadowOf(screen.get()).peekNextStartedActivityForResult() != null },
+        )
+        assertFalse("Recreated screen must remain alive waiting for user consent", screen.get().isFinishing)
+        assertEquals("Claimed session must not be cancelled by rotation", SessionState.PENDING_CONSENT, backingStore.load(sessionId)?.state)
+        assertEquals("Single-use takeForConsent must persist claim exactly once", 1, claimSaveCount.get())
+        assertEquals(0, blockingStore.mainThreadLoadCount.get())
+        assertFalse("Loading state must clear after callback arrives", loadingSessionOf(screen.get()))
+    }
+
+    @Test
+    fun `duplicate new intent during in-flight acquisition keeps live request and opens one prompt`() {
+        val blockingStore = BlockingStore()
+        controller = installController(store = blockingStore)
+        val sessionId = startShake("req-dup-acq")
+        blockingStore.mainThreadLoadCount.set(0)
+
+        blockingStore.blockLoads.set(true)
+        val screen = buildRequestScreen("req-dup-acq")
+        assertTrue(blockingStore.loadEntered.await(2, TimeUnit.SECONDS))
+
+        // Duplicate intent arrives while initial acquisition is still blocked in storeReader.
+        screen.newIntent(Intent(app, SessionRequestActivity::class.java).putExtra(KEY_REQUEST_ID, "req-dup-acq"))
+        idleMain()
+        assertFalse("Duplicate intent during acquisition must not finish the live screen", screen.get().isFinishing)
+        assertNull("Duplicate intent must not launch a replacement activity", shadowOf(screen.get()).peekNextStartedActivity())
+
+        blockingStore.releaseLoad.countDown()
+        blockingStore.blockLoads.set(false)
+        flushStoreReader()
+
+        assertTrue(
+            "Original acquisition must still open the prompt",
+            awaitMain { shadowOf(screen.get()).peekNextStartedActivityForResult() != null },
+        )
+        val prompt = shadowOf(screen.get()).nextStartedActivityForResult
+        assertEquals("com.android.systemui", prompt?.intent?.component?.packageName)
+        assertEquals("com.android.systemui", shadowOf(screen.get()).nextStartedActivity?.component?.packageName)
+        assertFalse(screen.get().isFinishing)
+        assertFalse("Screen must not stay stuck loading", loadingSessionOf(screen.get()))
+        assertNull("No second prompt may be opened", shadowOf(screen.get()).peekNextStartedActivityForResult())
+        assertNull("No replacement activity may be launched", shadowOf(screen.get()).peekNextStartedActivity())
+        assertEquals(SessionState.PENDING_CONSENT, backingStore.load(sessionId)?.state)
+        assertNotNull(backingStore.load(sessionId)?.consentShownAtUtcMs)
+        assertEquals(0, blockingStore.mainThreadLoadCount.get())
+    }
+
+    @Test
+    fun `duplicate new intent during blocked restoration does not invalidate restoration or stick loading`() {
+        val blockingStore = BlockingStore()
+        controller = installController(store = blockingStore)
+        val sessionId = startShake("req-dup-restore")
+        blockingStore.mainThreadLoadCount.set(0)
+
+        val screen = buildRequestScreen("req-dup-restore")
+        assertTrue(awaitMain { shadowOf(screen.get()).peekNextStartedActivityForResult() != null })
+        clearStartedActivities()
+
+        blockingStore.resetLatches()
+        blockingStore.blockLoads.set(true)
+        screen.recreate()
+        assertTrue(blockingStore.loadEntered.await(2, TimeUnit.SECONDS))
+
+        // Duplicate intent arrives BEFORE isPendingConsentAsync finishes restoring the screen.
+        screen.newIntent(Intent(app, SessionRequestActivity::class.java).putExtra(KEY_REQUEST_ID, "req-dup-restore"))
+
+        blockingStore.releaseLoad.countDown()
+        blockingStore.blockLoads.set(false)
+        flushStoreReader()
+
+        assertTrue(
+            "Restoration must finish despite duplicate onNewIntent",
+            awaitMain { !loadingSessionOf(screen.get()) && recordOf(screen.get())?.sessionId == sessionId && openedPromptForId(screen.get()) == sessionId },
+        )
+        assertFalse(screen.get().isFinishing)
+        assertNull("No second prompt may be opened", shadowOf(screen.get()).peekNextStartedActivityForResult())
+        assertNull("No replacement screen may be opened", shadowOf(screen.get()).peekNextStartedActivity())
+        assertEquals(SessionState.PENDING_CONSENT, backingStore.load(sessionId)?.state)
+        assertEquals(0, blockingStore.mainThreadLoadCount.get())
+    }
+
+    @Test
+    fun `back press during blocked restoration without open prompt releases only the abandoned pending session`() {
+        val blockingStore = BlockingStore()
+        controller = installController(store = blockingStore)
+        val sessionId = startShake("req-back-restore")
+        blockingStore.mainThreadLoadCount.set(0)
+
+        // Build a restored screen whose prompt was NOT open yet (waiting_for_consent = false).
+        val savedState = Bundle().apply {
+            putString("session_id", sessionId)
+            putBoolean("waiting_for_consent", false)
+        }
+        blockingStore.blockLoads.set(true)
+        val screen = Robolectric.buildActivity(
+            SessionRequestActivity::class.java,
+            Intent(app, SessionRequestActivity::class.java).putExtra(KEY_REQUEST_ID, "req-back-restore"),
+        ).apply { get().controllerOverride = controller }.setup(savedState)
+        assertTrue(blockingStore.loadEntered.await(2, TimeUnit.SECONDS))
+
+        screen.get().onBackPressedDispatcher.onBackPressed()
+        assertTrue("Back press must finish immediately while restoration lookup is blocked", screen.get().isFinishing)
+
+        blockingStore.releaseLoad.countDown()
+        blockingStore.blockLoads.set(false)
+        flushStoreReader()
+
+        assertEquals(
+            "Back during restoration must release the abandoned pending session",
+            SessionState.CANCELLED,
+            backingStore.load(sessionId)?.state,
+        )
+        assertNull(shadowOf(screen.get()).peekNextStartedActivityForResult())
+        assertEquals(0, blockingStore.mainThreadLoadCount.get())
+    }
+
+    @Test
+    fun `different new intent replaces an in-flight acquisition and stale callback releases only the abandoned pending session`() {
+        val blockingStore = BlockingStore()
+        controller = installController(store = blockingStore)
+        val firstId = startShake("req-replace-old")
+        blockingStore.mainThreadLoadCount.set(0)
+
+        val claimSaved = CountDownLatch(1)
+        val releaseOldWorker = CountDownLatch(1)
+        blockingStore.onAfterClaimSaved = { saved ->
+            if (saved.sessionId == firstId) {
+                claimSaved.countDown()
+                releaseOldWorker.await(4, TimeUnit.SECONDS)
+            }
+        }
+
+        val screen = buildRequestScreen("req-replace-old")
+        assertTrue("Worker must claim first request before replacement intent arrives", claimSaved.await(2, TimeUnit.SECONDS))
+
+        // Send a genuinely different request while the first acquisition's callback is still blocked.
+        screen.newIntent(Intent(app, SessionRequestActivity::class.java).putExtra(KEY_REQUEST_ID, "req-replace-new"))
+        releaseOldWorker.countDown()
+        flushStoreReader()
+        assertTrue(awaitMain { screen.get().isFinishing && backingStore.load(firstId)?.state == SessionState.CANCELLED })
+        flushStoreReader()
+
+        val replacement = shadowOf(screen.get()).nextStartedActivity
+        assertNotNull("Replacement intent must launch a new SessionRequestActivity", replacement)
+        assertEquals("req-replace-new", replacement!!.getStringExtra(KEY_REQUEST_ID))
+        val startedForResult = shadowOf(screen.get()).peekNextStartedActivityForResult()
+        assertFalse(
+            "Replaced screen must never open a capture prompt for the stale acquisition",
+            startedForResult?.intent?.component?.packageName == "com.android.systemui",
+        )
+        assertEquals("Abandoned pending session must be released", SessionState.CANCELLED, backingStore.load(firstId)?.state)
+        assertEquals(0, blockingStore.mainThreadLoadCount.get())
+
+        // Start a brand-new session and confirm a stale release for firstId never touches it.
+        val secondId = startShake("req-replace-new")
+        val live = buildRequestScreen("req-replace-new")
+        assertTrue(awaitMain { shadowOf(live.get()).peekNextStartedActivityForResult() != null })
+        controller.cancelPendingConsentAsync(firstId)
+        flushStoreReader()
+        assertEquals(SessionState.PENDING_CONSENT, backingStore.load(secondId)?.state)
+        assertFalse(live.get().isFinishing)
     }
 }
