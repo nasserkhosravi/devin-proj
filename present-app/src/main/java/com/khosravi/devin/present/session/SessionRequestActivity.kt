@@ -477,7 +477,7 @@ abstract class SessionConsentActivity : BaseActivity() {
         // Ignore answers when this screen no longer tracks a prompt (e.g. after stepping aside for a
         // new intent, or after cancel), never cancelling a different/newer request.
         if (openedPromptForSessionId == null || openedPromptForSessionId != record?.sessionId) {
-            if (record == null) finish()
+            if (record == null && pendingNewIntentGeneration == null) finish()
             return
         }
         val current = record ?: return finish()

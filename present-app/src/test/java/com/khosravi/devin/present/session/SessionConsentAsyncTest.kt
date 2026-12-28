@@ -70,6 +70,7 @@ class SessionConsentAsyncTest {
         val mainThreadLoadCount = AtomicInteger(0)
         @Volatile var measureMainIo = true
         @Volatile var onAfterClaimSaved: ((SessionRecord) -> Unit)? = null
+        @Volatile var onLoadBlock: ((String) -> Unit)? = null
 
         fun resetLatches() {
             loadEntered = CountDownLatch(1)
@@ -105,6 +106,7 @@ class SessionConsentAsyncTest {
 
         override fun load(sessionId: String): SessionRecord? {
             recordMainHit()
+            onLoadBlock?.invoke(sessionId)
             if (blockLoads.get() && Thread.currentThread().name == "DevinSessionStoreRead") {
                 loadEntered.countDown()
                 releaseLoad.await(4, TimeUnit.SECONDS)
@@ -1005,6 +1007,372 @@ class SessionConsentAsyncTest {
         assertEquals(StopReason.EXPIRED, backingStore.load(sessionB)?.stopReason)
         assertEquals("Replacement session C must remain untouched", SessionState.PENDING_CONSENT, backingStore.load(sessionC)?.state)
         assertTrue(drainStartedServices().isEmpty())
+    }
+
+    // --- Two fixes (PR #205): P1 (late B result while replacement C is pending) and Back with waiting_for_consent=true ---
+
+    private fun pendingRestoredIdOf(activity: Activity): String? {
+        val field = SessionConsentActivity::class.java.getDeclaredField("pendingRestoredSessionId")
+        field.isAccessible = true
+        return field.get(activity) as String?
+    }
+
+    private fun earlyConsentResultOf(activity: Activity): Any? {
+        val field = SessionConsentActivity::class.java.getDeclaredField("earlyConsentResult")
+        field.isAccessible = true
+        return field.get(activity)
+    }
+
+    /**
+     * Delivers an Android activity result through [ComponentActivity.onActivityResult] ->
+     * ActivityResultRegistry -> consentLauncher's registered callback. When this activity instance did
+     * not itself call launch() (e.g. prompt launched before recreation, or manually built saved state),
+     * [launchedKeys] is restored as Android's saved instance state would have it.
+     */
+    private fun deliverPromptResultThroughAndroidRegistry(
+        screen: ActivityController<SessionRequestActivity>,
+        resultCode: Int,
+        data: Intent?,
+    ): Boolean {
+        val keyToRc = keyToRcOf(screen)
+        // consentLauncher is registered first on SessionConsentActivity, before notificationPermissionLauncher.
+        val key = keyToRc.keys.firstOrNull { it.contains("consentLauncher") } ?: keyToRc.keys.firstOrNull() ?: return false
+        val rc = keyToRc[key] ?: return false
+        val registry = screen.get().activityResultRegistry
+        val launchedField = Class.forName("androidx.activity.result.ActivityResultRegistry")
+            .getDeclaredField("launchedKeys").apply { isAccessible = true }
+        @Suppress("UNCHECKED_CAST")
+        val launchedKeys = launchedField.get(registry) as MutableList<String>
+        val wasLaunched = launchedKeys.contains(key)
+        if (!wasLaunched) launchedKeys.add(key)
+        try {
+            val method = Class.forName("androidx.activity.ComponentActivity")
+                .getDeclaredMethod("onActivityResult", Int::class.javaPrimitiveType, Int::class.javaPrimitiveType, Intent::class.java)
+            method.isAccessible = true
+            method.invoke(screen.get(), rc, resultCode, data)
+            return true
+        } finally {
+            if (!wasLaunched) launchedKeys.remove(key)
+        }
+    }
+
+    @Test
+    fun `late restored B denial before pending C decision does not finish screen and C still takes over`() {
+        runLateRestoredBResultWhileCReplacementPending(
+            lateResultCode = Activity.RESULT_CANCELED,
+            lateResultData = null,
+            label = "denial",
+        )
+    }
+
+    @Test
+    fun `late restored B stale grant with data before pending C decision does not finish screen and C still takes over`() {
+        runLateRestoredBResultWhileCReplacementPending(
+            lateResultCode = Activity.RESULT_OK,
+            lateResultData = Intent().putExtra("stale-grant-marker", "from-b-prompt"),
+            label = "stale grant",
+        )
+    }
+
+    private fun runLateRestoredBResultWhileCReplacementPending(
+        lateResultCode: Int,
+        lateResultData: Intent?,
+        label: String,
+    ) {
+        val blockingStore = BlockingStore()
+        controller = installController(store = blockingStore)
+        val sessionB = startShake("req-late-b-old-$label")
+        val savedState = Bundle().apply {
+            putString("session_id", sessionB)
+            putBoolean("waiting_for_consent", true)
+        }
+
+        // Gate B's restored isPendingConsentAsync load on releaseRestoreLoad and C's subsequent
+        // evaluateNewIntentAsync load on releaseCDecision, so B's invalid-restore callback is guaranteed
+        // to run on main before C's decision callback.
+        val restoreLoadEntered = CountDownLatch(1)
+        val releaseRestoreLoad = CountDownLatch(1)
+        val cDecisionLoadEntered = CountDownLatch(1)
+        val releaseCDecision = CountDownLatch(1)
+        blockingStore.onLoadBlock = { id ->
+            if (id == sessionB && Thread.currentThread().name == "DevinSessionStoreRead") {
+                val stack = Thread.currentThread().stackTrace.joinToString("\n")
+                // Gate only direct load(B) calls (isPendingConsentAsync's readEffectiveRecord(B) and C's
+                // evaluateNewIntentAsync load), not the per-record loads inside expireStaleSessions().loadAll().
+                if (!stack.contains("SessionStore.loadAll")) {
+                    if (stack.contains("isPendingConsentAsync")) {
+                        restoreLoadEntered.countDown()
+                        assertTrue("Restore load for B timed out waiting for release", releaseRestoreLoad.await(5, TimeUnit.SECONDS))
+                    } else {
+                        cDecisionLoadEntered.countDown()
+                        assertTrue("C decision load for B timed out waiting for release", releaseCDecision.await(5, TimeUnit.SECONDS))
+                    }
+                }
+            }
+        }
+
+        val screenB = Robolectric.buildActivity(
+            SessionRequestActivity::class.java,
+            Intent(app, SessionRequestActivity::class.java),
+        ).apply { get().controllerOverride = controller }.setup(savedState)
+
+        try {
+            assertTrue("Restore lookup for B must enter storeReader", restoreLoadEntered.await(3, TimeUnit.SECONDS))
+
+            // B's outstanding prompt expired before C arrived; C is accepted by Devin.
+            backingStore.save(backingStore.load(sessionB)!!.copy(state = SessionState.CANCELLED, stopReason = StopReason.EXPIRED))
+            val sessionC = startShake("req-late-c-new-$label")
+
+            // Deliver C once via onNewIntent while B's restore lookup is still blocked.
+            val intentC = Intent(app, SessionRequestActivity::class.java).putExtra(KEY_REQUEST_ID, "req-late-c-new-$label")
+            screenB.newIntent(intentC)
+
+            // Let B's restore load finish so its callback posts to main, while C's decision load blocks next.
+            releaseRestoreLoad.countDown()
+            assertTrue("C's decision load must start on storeReader after B's restore load", cDecisionLoadEntered.await(3, TimeUnit.SECONDS))
+            // Robolectric PAUSED looper drains main tasks only from the test thread. C's load is held on
+            // releaseCDecision, so pumping main here runs B's restore callback while C's callback is
+            // guaranteed not to exist yet.
+            val deadline = System.nanoTime() + 3_000_000_000L
+            while (pendingRestoredIdOf(screenB.get()) != null && System.nanoTime() < deadline) {
+                idleMain()
+                Thread.sleep(5L)
+            }
+            idleMain()
+            assertNull("B's invalid restore must clear pendingRestoredSessionId", pendingRestoredIdOf(screenB.get()))
+            assertNull("B's invalid restore must clear earlyConsentResult", earlyConsentResultOf(screenB.get()))
+            assertNull("B's invalid restore must not track an open prompt", openedPromptForId(screenB.get()))
+            assertFalse("Screen B must stay open while C's replacement decision is pending", screenB.get().isFinishing)
+
+            // Deliver B's late Android result BEFORE C's decision via ComponentActivity.onActivityResult
+            // -> ActivityResultRegistry -> consentLauncher callback.
+            deliverPromptResultThroughAndroidRegistry(screenB, lateResultCode, lateResultData)
+            idleMain()
+
+            assertFalse("Late B $label must not finish screen while C's decision is pending", screenB.get().isFinishing)
+            assertTrue("B's late $label must not start RecordingService", drainStartedServices().isEmpty())
+            assertEquals("B's stop reason must remain EXPIRED", StopReason.EXPIRED, backingStore.load(sessionB)?.stopReason)
+            assertEquals("C must still be PENDING_CONSENT after B's late $label", SessionState.PENDING_CONSENT, backingStore.load(sessionC)?.state)
+
+            // Release C's decision; B's late result must not have prevented the handoff.
+            releaseCDecision.countDown()
+            flushStoreReader()
+            assertTrue("C's replacement decision must finish screen B", awaitMain { screenB.get().isFinishing })
+
+            val shadowB = shadowOf(screenB.get())
+            val handoff = shadowB.peekNextStartedActivity()
+            assertNotNull("Exactly one handoff intent must be launched for C", handoff)
+            assertEquals("req-late-c-new-$label", handoff!!.getStringExtra(KEY_REQUEST_ID))
+            val capturePrompts = mutableListOf<android.content.Intent>()
+            while (true) {
+                val nextForResult = shadowB.peekNextStartedActivityForResult() ?: break
+                // startActivity() also lands in startedActivitiesForResults with requestCode == -1;
+                // real capture prompts go through consentLauncher with a registry requestCode >= 0.
+                val item = shadowB.nextStartedActivityForResult
+                if (item.requestCode >= 0) capturePrompts.add(item.intent)
+            }
+            assertTrue("B's screen must not open a capture prompt (got $capturePrompts)", capturePrompts.isEmpty())
+            assertEquals("C must be handed off exactly once", 1, startedActivityCount(screenB.get()))
+            clearStartedActivities()
+
+            val screenC = Robolectric.buildActivity(SessionRequestActivity::class.java, handoff)
+                .apply { get().controllerOverride = controller }
+                .setup()
+            assertTrue("Receiving C screen must open one Android permission prompt", awaitMain {
+                shadowOf(screenC.get()).peekNextStartedActivityForResult() != null
+            })
+            val promptC = shadowOf(screenC.get()).nextStartedActivityForResult
+            assertEquals("com.android.systemui", promptC!!.intent.component!!.packageName)
+            assertNull("No second prompt may be opened for C", shadowOf(screenC.get()).peekNextStartedActivityForResult())
+            assertEquals(SessionState.PENDING_CONSENT, backingStore.load(sessionC)?.state)
+            assertTrue("No RecordingService before C grants consent", drainStartedServices().isEmpty())
+
+            assertTrue(
+                "Android result registry must deliver C's grant to consentLauncher",
+                deliverPromptResultThroughAndroidRegistry(screenC, Activity.RESULT_OK, Intent().putExtra("grant-c", true)),
+            )
+            assertTrue("Granting C through Android result path moves C to RECORDING and finishes screen C", awaitMain {
+                backingStore.load(sessionC)?.state == SessionState.RECORDING && screenC.get().isFinishing
+            })
+            val services = drainStartedServices()
+            assertEquals("Exactly one RecordingService must start for C", 1, services.size)
+            assertEquals(RecordingService::class.java.name, services.single().component?.className)
+            assertEquals(sessionC, services.single().getStringExtra(EXTRA_SESSION_ID))
+        } finally {
+            blockingStore.onLoadBlock = null
+            releaseRestoreLoad.countDown()
+            releaseCDecision.countDown()
+        }
+    }
+
+    private fun disposedOf(activity: Activity): Boolean {
+        val field = SessionConsentActivity::class.java.getDeclaredField("disposed").apply { isAccessible = true }
+        return field.getBoolean(activity)
+    }
+
+    private fun awaitQuiescentPendingSessions(timeoutMs: Long = 3_000L) {
+        val deadline = System.nanoTime() + timeoutMs * 1_000_000L
+        while (backingStore.loadAll().any { it.state.isActive } && System.nanoTime() < deadline) {
+            Thread.sleep(5L)
+        }
+    }
+
+    private fun keyToRcOf(screen: ActivityController<SessionRequestActivity>): Map<String, Int> {
+        val keyToRcField = Class.forName("androidx.activity.result.ActivityResultRegistry")
+            .getDeclaredField("keyToRc").apply { isAccessible = true }
+        @Suppress("UNCHECKED_CAST")
+        return keyToRcField.get(screen.get().activityResultRegistry) as Map<String, Int>
+    }
+
+    private fun startedActivityCount(activity: Activity): Int {
+        val shadow = shadowOf(activity)
+        var count = 0
+        while (shadow.peekNextStartedActivity() != null) {
+            shadow.nextStartedActivity
+            count++
+        }
+        return count
+    }
+
+    @Test
+    fun `real Back dispatch and Android result path with waiting_for_consent=true respect disabled leave callback and no reopen`() {
+        // Part 1: solo restored outstanding prompt (waiting_for_consent=true, no replacement).
+        run {
+            SessionFixture.forgetSharedController()
+            val blockingStore = BlockingStore()
+            controller = installController(store = blockingStore)
+            val sessionB = startShake("req-back-wait-solo")
+            val screenB = buildRequestScreen("req-back-wait-solo")
+            assertTrue(awaitMain { shadowOf(screenB.get()).peekNextStartedActivityForResult() != null })
+            clearStartedActivities()
+            drainStartedServices()
+
+            val saved = Bundle()
+            screenB.saveInstanceState(saved)
+            assertTrue(saved.getBoolean("waiting_for_consent"))
+            val recreated = Robolectric.buildActivity(
+                SessionRequestActivity::class.java,
+                screenB.get().intent,
+            ).apply { get().controllerOverride = controller }.create(saved)
+            val leaveField = SessionConsentActivity::class.java.getDeclaredField("leaveScreenCallback").apply { isAccessible = true }
+            val callback = leaveField.get(recreated.get()) as androidx.activity.OnBackPressedCallback
+            assertFalse("leaveScreenCallback must be disabled while restored prompt is outstanding", callback.isEnabled)
+
+            recreated.get().onBackPressedDispatcher.onBackPressed()
+            // With leaveScreenCallback disabled, Back falls through to default activity finish, not cancel():
+            // no requestStop, B remains PENDING_CONSENT on disk until prompt result or expiry.
+            assertTrue("Default Back fallback finishes activity window when leaveScreenCallback is disabled", recreated.get().isFinishing)
+            idleMain()
+            assertEquals("B must NOT be cancelled by leaveScreenCallback during outstanding prompt", SessionState.PENDING_CONSENT, backingStore.load(sessionB)?.state)
+            assertNull("No duplicate launch on Back", shadowOf(recreated.get()).peekNextStartedActivity())
+
+            // Android result path after Back dismissal: denial cleans up B once and never reopens a prompt.
+            invokeOnConsentResult(recreated.get(), Activity.RESULT_CANCELED, null)
+            flushStoreReader()
+            assertTrue(awaitMain { backingStore.load(sessionB)?.state == SessionState.CANCELLED })
+            assertNull("Prompt must never reopen after genuine dismissal and denial", shadowOf(recreated.get()).peekNextStartedActivityForResult())
+            assertTrue(drainStartedServices().isEmpty())
+            screenB.pause().stop().destroy()
+            recreated.destroy()
+            clearStartedActivities()
+        }
+        flushStoreReader()
+        awaitQuiescentPendingSessions()
+
+        // Part 2: restored outstanding prompt for B with replacement C pending, Back dispatched
+        // separately from the Android result path:
+        //   2a. Back with waiting_for_consent=true dismisses the window via fallback finish (not cancel()),
+        //       and a subsequent result from Android must not cancel C or reopen the dismissed window.
+        //   2b. Android result arriving without Back (denial on invalid B) must not finish or cancel C; a
+        //       subsequent genuine Back dismisses the screen cleanly and C can still be granted normally.
+        for (backFirst in listOf(true, false)) {
+            awaitQuiescentPendingSessions()
+            val blockingStore = BlockingStore()
+            controller = installController(store = blockingStore)
+            val suffix = if (backFirst) "back-first" else "result-first"
+            val sessionB = startShake("req-back-wait-old-$suffix")
+            val savedState = Bundle().apply {
+                putString("session_id", sessionB)
+                putBoolean("waiting_for_consent", true)
+            }
+            blockingStore.blockLoads.set(true)
+            val screenB = Robolectric.buildActivity(
+                SessionRequestActivity::class.java,
+                Intent(app, SessionRequestActivity::class.java),
+            ).apply { get().controllerOverride = controller }.setup(savedState)
+            try {
+                assertTrue("Restore load for B must enter storeReader ($suffix)", blockingStore.loadEntered.await(3, TimeUnit.SECONDS))
+                val leaveField = SessionConsentActivity::class.java.getDeclaredField("leaveScreenCallback").apply { isAccessible = true }
+                val callback = leaveField.get(screenB.get()) as androidx.activity.OnBackPressedCallback
+                assertFalse("leaveScreenCallback must be disabled while waiting_for_consent=true ($suffix)", callback.isEnabled)
+
+                backingStore.save(backingStore.load(sessionB)!!.copy(state = SessionState.CANCELLED, stopReason = StopReason.EXPIRED))
+                val sessionC = startShake("req-back-wait-new-$suffix")
+                screenB.newIntent(Intent(app, SessionRequestActivity::class.java).putExtra(KEY_REQUEST_ID, "req-back-wait-new-$suffix"))
+
+                if (backFirst) {
+                    screenB.get().onBackPressedDispatcher.onBackPressed()
+                    assertTrue("Back with disabled leaveScreenCallback falls back to activity finish ($suffix)", screenB.get().isFinishing)
+                    deliverPromptResultThroughAndroidRegistry(screenB, Activity.RESULT_CANCELED, null)
+                    // Real Android destroys a finishing activity after Back; destroy BEFORE C's decision resolves
+                    // so onDestroy marks this screen disposed and a stale handoff cannot launch from it.
+                    screenB.pause().stop().destroy()
+                } else {
+                    // Android result path without Back: B's late denial is consumed cleanly and must not cancel C.
+                    deliverPromptResultThroughAndroidRegistry(screenB, Activity.RESULT_CANCELED, null)
+                    assertFalse("Late B denial alone must not finish screen while C's decision is pending ($suffix)", screenB.get().isFinishing)
+                    assertTrue("B's late denial must never start RecordingService (got ${drainStartedServices().map { it.toUri(0) }})", drainStartedServices().isEmpty())
+                    // Genuine Back dismissal afterwards must still fall through to framework finish (not cancel()).
+                    screenB.get().onBackPressedDispatcher.onBackPressed()
+                    assertTrue("Back after B's late result dismisses window without cancel() ($suffix)", screenB.get().isFinishing)
+                    screenB.pause().stop().destroy()
+                }
+                idleMain()
+
+                blockingStore.blockLoads.set(false)
+                blockingStore.releaseLoad.countDown()
+                flushStoreReader()
+
+                assertEquals("B's stop reason stays EXPIRED ($suffix)", StopReason.EXPIRED, backingStore.load(sessionB)?.stopReason)
+                assertEquals("C must remain PENDING_CONSENT and untouched by Back/B result ($suffix)", SessionState.PENDING_CONSENT, backingStore.load(sessionC)?.state)
+                assertEquals("A genuinely dismissed screen must not reopen a capture prompt ($suffix)", 0, countCapturePromptsStarted(screenB.get()))
+                assertNull("No buffered early consent result may linger ($suffix)", earlyConsentResultOf(screenB.get()))
+                assertTrue("Dismissed screen must be disposed after destroy ($suffix)", disposedOf(screenB.get()))
+                assertTrue("No service may start from a dismissed screen after destroy ($suffix)", drainStartedServices().isEmpty())
+
+                // C itself is still live and can be opened in a fresh screen normally.
+                clearStartedActivities()
+                val screenC = Robolectric.buildActivity(
+                    SessionRequestActivity::class.java,
+                    Intent(app, SessionRequestActivity::class.java).putExtra(KEY_REQUEST_ID, "req-back-wait-new-$suffix"),
+                ).apply { get().controllerOverride = controller }.setup()
+                assertTrue("C's live screen opens its capture prompt ($suffix)", awaitMain {
+                    shadowOf(screenC.get()).peekNextStartedActivityForResult() != null
+                })
+                assertEquals("Exactly one prompt on C's live screen ($suffix)", 1, countCapturePromptsStarted(screenC.get()))
+                assertTrue("No RecordingService before C grants ($suffix)", drainStartedServices().isEmpty())
+                deliverPromptResultThroughAndroidRegistry(screenC, Activity.RESULT_OK, Intent().putExtra("grant", true))
+                assertTrue("C still records normally after its prompt grant ($suffix)", awaitMain {
+                    backingStore.load(sessionC)?.state == SessionState.RECORDING
+                })
+                controller.requestStop(sessionC, StopReason.USER)
+                flushStoreReader()
+                screenC.pause().stop().destroy()
+            } finally {
+                blockingStore.blockLoads.set(false)
+                blockingStore.releaseLoad.countDown()
+            }
+        }
+    }
+
+    private fun countCapturePromptsStarted(activity: Activity): Int {
+        val shadow = shadowOf(activity)
+        var count = 0
+        while (shadow.peekNextStartedActivityForResult() != null) {
+            val item = shadow.nextStartedActivityForResult
+            if (item.intent.component?.packageName == "com.android.systemui") count++
+        }
+        return count
     }
 
     // --- Focused fix 2: Keep in-flight acquisition alive across recreation and duplicate intents ---
