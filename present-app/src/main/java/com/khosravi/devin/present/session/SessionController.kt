@@ -1137,7 +1137,6 @@ class SessionController internal constructor(
                 unsavedTerminalOverlays.remove(sessionId)
                 videoCheckRetries.remove(sessionId)
                 finalizingSinceElapsedMs.remove(sessionId)
-                videoCheckRetries.remove(sessionId)
                 newlyCompleted = notifiedReportSessions.add(sessionId)
             }
         }
@@ -1470,24 +1469,29 @@ class SessionController internal constructor(
                         var savedTimeout = false
                         synchronized(sessionIoLock(record.sessionId)) {
                             val fresh = readEffectiveRecord(record.sessionId) ?: return@forEach
+                            if (fresh.state != SessionState.RECORDING) return@forEach
                             val stoppedFresh = withUnsavedStop(fresh)
-                            // Timeout takes ownership of this close. Retire the exact superseded close and stop
-                            // before saving INCOMPLETE so no queued retry can run closeVideo or write FINALIZING.
-                            synchronized(lock) {
-                                unsavedCloses.remove(record.sessionId, pendingClose)
-                                unsavedStops.remove(record.sessionId)
-                                finalizingSinceElapsedMs.remove(record.sessionId)
+                            // Timeout takes ownership of this close only while it still owns unsavedCloses.
+                            // Retire the exact superseded close and stop before saving INCOMPLETE so no
+                            // queued retry can run closeVideo or write FINALIZING.
+                            val retired = synchronized(lock) {
+                                if (!unsavedCloses.remove(record.sessionId, pendingClose)) {
+                                    false
+                                } else {
+                                    unsavedStops.remove(record.sessionId)
+                                    finalizingSinceElapsedMs.remove(record.sessionId)
+                                    true
+                                }
                             }
-                            if (fresh.state == SessionState.RECORDING) {
-                                val timedOut = stoppedFresh.copy(
-                                    state = SessionState.INCOMPLETE,
-                                    stopReason = stoppedFresh.stopReason ?: pendingClose.reasonIfNeverStopped,
-                                    detail = pendingClose.failure ?: stoppedFresh.detail,
-                                    reportFailure = REPORT_TIMEOUT_DETAIL,
-                                )
-                                saveOrOverlay(timedOut)
-                                savedTimeout = true
-                            }
+                            if (!retired) return@forEach
+                            val timedOut = stoppedFresh.copy(
+                                state = SessionState.INCOMPLETE,
+                                stopReason = stoppedFresh.stopReason ?: pendingClose.reasonIfNeverStopped,
+                                detail = pendingClose.failure ?: stoppedFresh.detail,
+                                reportFailure = REPORT_TIMEOUT_DETAIL,
+                            )
+                            saveOrOverlay(timedOut)
+                            savedTimeout = true
                         }
                         if (savedTimeout) notifyChanged()
                     }

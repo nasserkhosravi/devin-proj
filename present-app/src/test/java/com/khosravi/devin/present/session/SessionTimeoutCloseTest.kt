@@ -349,6 +349,139 @@ class SessionTimeoutCloseTest {
         assertEquals("Retired close of firstId must not remain queued after settlement", false, unsavedClosesOf(controller).containsKey(firstId))
     }
 
+    // --- Focused fix 5: Ignore obsolete close timeouts when pendingClose was replaced or completed ---
+
+    @Suppress("UNCHECKED_CAST")
+    private fun unsavedStopsMapOf(controller: SessionController): MutableMap<String, Any> {
+        val field = SessionController::class.java.getDeclaredField("unsavedStops").apply { isAccessible = true }
+        return field.get(controller) as MutableMap<String, Any>
+    }
+
+    @Suppress("UNCHECKED_CAST")
+    private fun finalizingSinceMapOf(controller: SessionController): MutableMap<String, Long> {
+        val field = SessionController::class.java.getDeclaredField("finalizingSinceElapsedMs").apply { isAccessible = true }
+        return field.get(controller) as MutableMap<String, Long>
+    }
+
+    private fun invokeExpireStaleSessions(controller: SessionController) {
+        val method = SessionController::class.java.getDeclaredMethod("expireStaleSessions").apply { isAccessible = true }
+        method.invoke(controller)
+    }
+
+    @Test
+    fun `stale close timeout that loses ownership after replacement preserves newer close, stop, timer and RECORDING state`() {
+        val scheduler = ManualScheduledExecutor()
+        val refusing = RefusingStore(rootDir)
+        val controller = newController(store = refusing, scheduler = scheduler)
+        controllerInstanceForStaleCheck = controller
+        val sessionId = failedCloseSession(controller, refusing, "fix5-replaced-close")
+        val closeA = unsavedClosesMapOf(controller)[sessionId]!!
+        val closeB = newUnsavedCloseLike(closeA, ageOffsetMs = 10 * 60_000L)
+        val stopB = unsavedStopsMapOf(controller)[sessionId]!!
+        val timerB = SystemClock.elapsedRealtime() + 10_000L
+        finalizingSinceMapOf(controller)[sessionId] = timerB
+
+        // Advance past closeA's timeout while refusing saves is lifted.
+        refusing.refuseAllSaves = false
+        ShadowSystemClock.advanceBy(Duration.ofSeconds(61))
+
+        val ioLock = sessionIoLockOf(controller, sessionId)
+        val timeoutStarted = CountDownLatch(1)
+        val timeoutDone = CountDownLatch(1)
+        val timeoutThread = Thread({
+            timeoutStarted.countDown()
+            try {
+                invokeExpireStaleSessions(controller)
+            } finally {
+                timeoutDone.countDown()
+            }
+        }, "fix5-timeout-replaced")
+
+        try {
+            synchronized(ioLock) {
+                timeoutThread.start()
+                assertTrue(timeoutStarted.await(2, TimeUnit.SECONDS))
+                awaitBlockedOnExpireStale(timeoutThread)
+                // While timeoutThread already snapshotted closeA and waits on sessionIoLock,
+                // replace closeA with closeB.
+                unsavedClosesMapOf(controller)[sessionId] = closeB
+                unsavedStopsMapOf(controller)[sessionId] = stopB
+                finalizingSinceMapOf(controller)[sessionId] = timerB
+            }
+            assertTrue("Timeout thread did not finish", timeoutDone.await(5, TimeUnit.SECONDS))
+            timeoutThread.join(5_000L)
+        } finally {
+            if (timeoutThread.isAlive) timeoutThread.join(5_000L)
+        }
+
+        assertEquals("Obsolete timeout for closeA must not write INCOMPLETE over closeB", SessionState.RECORDING, store.load(sessionId)?.state)
+        assertNull("Obsolete timeout must not stamp reportFailure", store.load(sessionId)?.reportFailure)
+        assertTrue("Newer closeB must remain registered", unsavedClosesMapOf(controller)[sessionId] === closeB)
+        assertTrue("Stop belonging to closeB must not be cleared", unsavedStopsMapOf(controller)[sessionId] === stopB)
+        assertEquals("Finalizing timer belonging to closeB must not be cleared", timerB, finalizingSinceMapOf(controller)[sessionId])
+    }
+
+    @Test
+    fun `stale close timeout after close completed into FINALIZING preserves stop and timer`() {
+        val scheduler = ManualScheduledExecutor()
+        val refusing = RefusingStore(rootDir)
+        val controller = newController(store = refusing, scheduler = scheduler)
+        controllerInstanceForStaleCheck = controller
+        val sessionId = failedCloseSession(controller, refusing, "fix5-completed-close")
+        val stopEntry = unsavedStopsMapOf(controller)[sessionId]!!
+        val finalizingTimer = SystemClock.elapsedRealtime() + 5_000L
+        finalizingSinceMapOf(controller)[sessionId] = finalizingTimer
+
+        refusing.refuseAllSaves = false
+        ShadowSystemClock.advanceBy(Duration.ofSeconds(61))
+
+        val ioLock = sessionIoLockOf(controller, sessionId)
+        val timeoutStarted = CountDownLatch(1)
+        val timeoutDone = CountDownLatch(1)
+        val timeoutThread = Thread({
+            timeoutStarted.countDown()
+            try {
+                invokeExpireStaleSessions(controller)
+            } finally {
+                timeoutDone.countDown()
+            }
+        }, "fix5-timeout-completed")
+
+        try {
+            synchronized(ioLock) {
+                timeoutThread.start()
+                assertTrue(timeoutStarted.await(2, TimeUnit.SECONDS))
+                awaitBlockedOnExpireStale(timeoutThread)
+                // Simulate closeA finishing before timeout acquires sessionIoLock.
+                unsavedClosesMapOf(controller).remove(sessionId)
+                store.save(store.load(sessionId)!!.copy(state = SessionState.FINALIZING, videoClosed = true))
+            }
+            assertTrue("Timeout thread did not finish", timeoutDone.await(5, TimeUnit.SECONDS))
+            timeoutThread.join(5_000L)
+        } finally {
+            if (timeoutThread.isAlive) timeoutThread.join(5_000L)
+        }
+
+        assertEquals(SessionState.FINALIZING, store.load(sessionId)?.state)
+        assertTrue("Non-owned stop must not be cleared when session is no longer RECORDING", unsavedStopsMapOf(controller)[sessionId] === stopEntry)
+        assertEquals("Finalizing timer must not be cleared when session is no longer RECORDING", finalizingTimer, finalizingSinceMapOf(controller)[sessionId])
+    }
+
+    private fun awaitBlockedOnExpireStale(thread: Thread) {
+        val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
+        while (System.nanoTime() < deadline) {
+            if (thread.state == Thread.State.BLOCKED) {
+                val onExpire = thread.stackTrace.any { frame ->
+                    frame.className == SessionController::class.java.name &&
+                        frame.methodName == "expireStaleSessions"
+                }
+                if (onExpire) return
+            }
+            Thread.sleep(5L)
+        }
+        throw AssertionError("Timeout thread never blocked on sessionIoLock; state=${thread.state}")
+    }
+
     private fun awaitBlockedOnRetry(thread: Thread) {
         val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
         while (System.nanoTime() < deadline) {
