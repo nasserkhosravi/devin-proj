@@ -27,8 +27,10 @@ import java.io.File
 import java.io.IOException
 import java.util.ArrayDeque
 import java.util.concurrent.AbstractExecutorService
+import java.util.concurrent.Callable
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Delayed
+import java.util.concurrent.FutureTask
 import java.util.concurrent.ScheduledExecutorService
 import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.TimeUnit
@@ -68,6 +70,7 @@ class SessionOverlayRetryTest {
         store: SessionStore = this.store,
         scheduler: ScheduledExecutorService,
         notifications: SessionNotifications = SessionNotifications(app),
+        reportLogSource: SessionLogSource = FakeLogSource(),
         videoOutcomeValidator: ((File, Long, Int) -> VideoValidationResult)? = null,
     ) = SessionController(
         app,
@@ -75,7 +78,7 @@ class SessionOverlayRetryTest {
         videoValidator = if (videoOutcomeValidator == null) { _, _, _ -> true } else null,
         videoOutcomeValidator = videoOutcomeValidator,
         reportDelayMs = 0L,
-        reportLogSource = FakeLogSource(),
+        reportLogSource = reportLogSource,
         unsavedRetryMs = 50L,
         store = store,
         registeredClients = { setOf(CLIENT) },
@@ -290,21 +293,21 @@ class SessionOverlayRetryTest {
         )
         val sessionId = createClosedDeletableNeedingRebuild(controller, "fix3-delete-wins")
 
-        val rebuildDone = CountDownLatch(1)
-        val rebuildThread = Thread({
-            try {
-                invokeSettleReportOf(controller, sessionId)
-            } finally {
-                rebuildDone.countDown()
-            }
-        }, "rebuild-delete-wins")
-        rebuildThread.start()
-        assertTrue("Rebuild must reach validation outside lock", validationEntered.await(4, TimeUnit.SECONDS))
+        val rebuildTask = FutureTask<Unit>(Callable {
+            invokeSettleReportOf(controller, sessionId)
+        })
+        val rebuildThread = Thread(rebuildTask, "rebuild-delete-wins")
+        try {
+            rebuildThread.start()
+            assertTrue("Rebuild must reach validation outside lock", validationEntered.await(4, TimeUnit.SECONDS))
 
-        assertTrue("Delete must succeed while session is still closed and inactive", controller.delete(sessionId))
-        releaseValidation.countDown()
-        assertTrue("Rebuild must finish cleanly", rebuildDone.await(4, TimeUnit.SECONDS))
-        rebuildThread.join(4_000L)
+            assertTrue("Delete must succeed while session is still closed and inactive", controller.delete(sessionId))
+            releaseValidation.countDown()
+            rebuildTask.get(4, TimeUnit.SECONDS)
+        } finally {
+            releaseValidation.countDown()
+            if (rebuildThread.isAlive) rebuildThread.join(4_000L)
+        }
 
         scheduler.runAllPendingNow()
         shadowOf(Looper.getMainLooper()).idle()
@@ -340,7 +343,7 @@ class SessionOverlayRetryTest {
         repeat(20) { attempt ->
             val scheduler = ManualScheduledExecutor()
             val rebuildLoads = java.util.concurrent.atomic.AtomicInteger(0)
-            val deleteResult = java.util.concurrent.atomic.AtomicReference<Boolean?>(null)
+            val deleteTaskRef = java.util.concurrent.atomic.AtomicReference<FutureTask<Boolean>?>(null)
             val deleteThreadRef = java.util.concurrent.atomic.AtomicReference<Thread?>(null)
             lateinit var controller: SessionController
             lateinit var sessionId: String
@@ -353,9 +356,9 @@ class SessionOverlayRetryTest {
                         val hit = rebuildLoads.incrementAndGet()
                         if (hit == 2) {
                             // Exactly at settleReportOf's fresh load inside sessionIoLock before FINALIZING save.
-                            val delThread = Thread({
-                                deleteResult.set(controller.delete(sessionId))
-                            }, "delete-race-$attempt")
+                            val delTask = FutureTask(Callable { controller.delete(sessionId) })
+                            val delThread = Thread(delTask, "delete-race-$attempt")
+                            deleteTaskRef.set(delTask)
                             deleteThreadRef.set(delThread)
                             delThread.start()
                             awaitBlockedOnDeleteLock(delThread)
@@ -371,21 +374,21 @@ class SessionOverlayRetryTest {
             )
             sessionId = createClosedDeletableNeedingRebuild(controller, "fix3-race-$attempt")
 
-            val rebuildDone = CountDownLatch(1)
-            val rebuildThread = Thread({
-                try {
-                    invokeSettleReportOf(controller, sessionId)
-                } finally {
-                    rebuildDone.countDown()
-                }
-            }, workerName)
-            rebuildThread.start()
-            assertTrue("Rebuild did not finish on attempt $attempt", rebuildDone.await(5, TimeUnit.SECONDS))
-            rebuildThread.join(5_000L)
-            val delThread = deleteThreadRef.get()
-            assertTrue("Delete thread never started on attempt $attempt", delThread != null)
-            delThread!!.join(5_000L)
-            val deleted = deleteResult.get()!!
+            val rebuildTask = FutureTask<Unit>(Callable {
+                invokeSettleReportOf(controller, sessionId)
+            })
+            val rebuildThread = Thread(rebuildTask, workerName)
+            val deleted: Boolean
+            try {
+                rebuildThread.start()
+                rebuildTask.get(5, TimeUnit.SECONDS)
+                val delTask = deleteTaskRef.get()
+                assertTrue("Delete thread never started on attempt $attempt", delTask != null)
+                deleted = delTask!!.get(5, TimeUnit.SECONDS)
+            } finally {
+                if (rebuildThread.isAlive) rebuildThread.join(5_000L)
+                deleteThreadRef.get()?.let { if (it.isAlive) it.join(5_000L) }
+            }
 
             scheduler.runAllPendingNow()
             shadowOf(Looper.getMainLooper()).idle()
@@ -447,6 +450,215 @@ class SessionOverlayRetryTest {
         assertTrue(sessionId in reportedIds)
     }
 
+    // --- Fix C (PR #205): Retire only superseded overlay after successful FINALIZING transition ---
+
+    private fun pausingLogSource(
+        entered: CountDownLatch,
+        release: CountDownLatch,
+    ): SessionLogSource {
+        val delegate = FakeLogSource()
+        return object : SessionLogSource by delegate {
+            override fun readEvents(clientPackage: String, fromUtcMs: Long, toUtcMs: Long): RowRead {
+                entered.countDown()
+                release.await(5, TimeUnit.SECONDS)
+                return delegate.readEvents(clientPackage, fromUtcMs, toUtcMs)
+            }
+
+            override fun readAttempts(
+                clientPackage: String,
+                writtenSinceUtcMs: Long,
+                alsoRowIds: List<Long>,
+                pendingOnly: Boolean,
+            ): RowRead {
+                entered.countDown()
+                release.await(5, TimeUnit.SECONDS)
+                return delegate.readAttempts(clientPackage, writtenSinceUtcMs, alsoRowIds, pendingOnly)
+            }
+        }
+    }
+
+    @Test
+    fun `successful finalizing transition retires superseded overlay so stale retry cannot revert it and delete respects finalizing`() {
+        val scheduler = ManualScheduledExecutor()
+        val refuseIncomplete = AtomicBoolean(false)
+        val staleIncompleteSaves = java.util.concurrent.atomic.AtomicInteger(0)
+        val reportEntered = CountDownLatch(1)
+        val releaseReport = CountDownLatch(1)
+        val customStore = object : SessionStore(rootDir) {
+            override fun save(record: SessionRecord) {
+                if (record.state == SessionState.INCOMPLETE && record.detail == "old-terminal-overlay") {
+                    if (refuseIncomplete.get()) {
+                        throw IOException("Disk temporarily read-only")
+                    }
+                    staleIncompleteSaves.incrementAndGet()
+                }
+                super.save(record)
+            }
+        }
+        val controller = newController(
+            store = customStore,
+            scheduler = scheduler,
+            reportLogSource = pausingLogSource(reportEntered, releaseReport),
+        )
+        val sessionId = createClosedDeletableNeedingRebuild(controller, "fixc-supersede")
+        val initialClosed = store.load(sessionId)!!
+
+        // Force persistence of a terminal INCOMPLETE overlay to fail and hold its queued retry.
+        refuseIncomplete.set(true)
+        val oldOverlay = initialClosed.copy(state = SessionState.INCOMPLETE, detail = "old-terminal-overlay")
+        saveOrOverlay(controller, oldOverlay)
+        assertEquals("Superseded overlay retry must be queued", 1, scheduler.pendingScheduledCount)
+        assertEquals("old-terminal-overlay", controller.session(sessionId)?.detail)
+        assertNull("Superseded overlay must not be on disk yet", store.load(sessionId)?.detail)
+
+        // Restore writable storage and start a report rebuild before the queued retry executes.
+        refuseIncomplete.set(false)
+        invokeSettleReportOf(controller, sessionId)
+
+        // Pause report completion after FINALIZING is written (reportBuilder runs on its own thread; queued retry sits in scheduler).
+        val staleRetry = scheduler.pollOnePendingTask()!!
+        try {
+            assertTrue("Report build must enter log read after FINALIZING write", reportEntered.await(5, TimeUnit.SECONDS))
+
+            assertEquals("Persisted state must be FINALIZING", SessionState.FINALIZING, store.load(sessionId)?.state)
+            assertEquals("Effective state must be FINALIZING, not superseded overlay", SessionState.FINALIZING, controller.session(sessionId)?.state)
+
+            // Drain the old queued retry: it must not overwrite FINALIZING with old-terminal-overlay.
+            staleRetry.run()
+            assertEquals("Stale retry must not revert persisted FINALIZING state", SessionState.FINALIZING, store.load(sessionId)?.state)
+            assertEquals("Stale retry must not revert effective FINALIZING state", SessionState.FINALIZING, controller.session(sessionId)?.state)
+            assertEquals("Stale retry must not write superseded overlay to disk", 0, staleIncompleteSaves.get())
+
+            // Delete must respect the active FINALIZING transition.
+            assertFalse("Delete must return false while report rebuild FINALIZING transition is active", controller.delete(sessionId))
+            assertEquals(SessionState.FINALIZING, store.load(sessionId)?.state)
+
+            // Finish the report rebuild and verify consistent state after restart.
+            // Because oldOverlay carried a non-null detail, SessionRecord.asEnded() resolves to INCOMPLETE with a rebuilt report.
+            releaseReport.countDown()
+            val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
+            while (System.nanoTime() < deadline) {
+                scheduler.runAllPendingNow()
+                shadowOf(Looper.getMainLooper()).idle()
+                if (store.load(sessionId)?.state == SessionState.INCOMPLETE && store.reportFile(sessionId).isFile) break
+                Thread.sleep(10L)
+            }
+        } finally {
+            releaseReport.countDown()
+        }
+
+        scheduler.runAllPendingNow()
+        shadowOf(Looper.getMainLooper()).idle()
+        assertEquals(SessionState.INCOMPLETE, store.load(sessionId)?.state)
+        assertNull(store.load(sessionId)?.reportFailure)
+        assertTrue("Rebuilt report.json must exist", store.reportFile(sessionId).isFile)
+
+        val restarted = newController(store = customStore, scheduler = scheduler)
+        restarted.recoverInterruptedSessions()
+        scheduler.runAllPendingNow()
+        shadowOf(Looper.getMainLooper()).idle()
+        assertEquals(SessionState.INCOMPLETE, restarted.session(sessionId)?.state)
+        assertEquals(SessionState.INCOMPLETE, store.load(sessionId)?.state)
+    }
+
+    @Test
+    fun `failed finalizing write in settleReportOf retains recoverable overlay and pending retry`() {
+        val scheduler = ManualScheduledExecutor()
+        val refuseIncomplete = AtomicBoolean(false)
+        val refuseFinalizing = AtomicBoolean(false)
+        val customStore = object : SessionStore(rootDir) {
+            override fun save(record: SessionRecord) {
+                if (refuseIncomplete.get() && record.state == SessionState.INCOMPLETE && record.detail == "recoverable-overlay") {
+                    throw IOException("Disk temporarily read-only for INCOMPLETE")
+                }
+                if (refuseFinalizing.get() && record.state == SessionState.FINALIZING) {
+                    throw IOException("Disk temporarily read-only for FINALIZING")
+                }
+                super.save(record)
+            }
+        }
+        val controller = newController(store = customStore, scheduler = scheduler)
+        val sessionId = createClosedDeletableNeedingRebuild(controller, "fixc-write-fail")
+        val initialClosed = store.load(sessionId)!!
+
+        refuseIncomplete.set(true)
+        val overlay = initialClosed.copy(state = SessionState.INCOMPLETE, detail = "recoverable-overlay")
+        saveOrOverlay(controller, overlay)
+        assertEquals(1, scheduler.pendingScheduledCount)
+
+        // Fail the FINALIZING write inside settleReportOf: overlay and pending retry must stay intact.
+        refuseFinalizing.set(true)
+        invokeSettleReportOf(controller, sessionId)
+        assertEquals(SessionState.INCOMPLETE, controller.session(sessionId)?.state)
+        assertEquals("recoverable-overlay", controller.session(sessionId)?.detail)
+        assertNull(store.load(sessionId)?.detail)
+
+        // Once storage becomes writable again, the retained pending retry persists the recoverable overlay.
+        refuseIncomplete.set(false)
+        refuseFinalizing.set(false)
+        assertTrue("Pending retry must still be queued", scheduler.runOnePendingTask())
+        assertEquals("recoverable-overlay", store.load(sessionId)?.detail)
+        assertEquals(SessionState.INCOMPLETE, store.load(sessionId)?.state)
+    }
+
+    @Test
+    fun `successful finalizing transition preserves a newer overlay and unrelated session overlays`() {
+        val scheduler = ManualScheduledExecutor()
+        val refuseIncomplete = AtomicBoolean(false)
+        val armed = AtomicBoolean(false)
+        val injectedNewer = AtomicBoolean(false)
+        lateinit var controller: SessionController
+        val targetSessionId = java.util.concurrent.atomic.AtomicReference<String?>(null)
+        lateinit var newerOverlay: SessionRecord
+        val customStore = object : SessionStore(rootDir) {
+            override fun save(record: SessionRecord) {
+                if (refuseIncomplete.get() && record.state == SessionState.INCOMPLETE) {
+                    throw IOException("Disk temporarily read-only for overlay")
+                }
+                super.save(record)
+                if (armed.get() && record.sessionId == targetSessionId.get() && record.state == SessionState.FINALIZING && injectedNewer.compareAndSet(false, true)) {
+                    val injectTask = FutureTask<Unit>(Callable {
+                        saveOrOverlay(controller, newerOverlay)
+                    })
+                    val injectThread = Thread(injectTask, "fixc-inject-newer-overlay")
+                    try {
+                        injectThread.start()
+                        injectTask.get(4, TimeUnit.SECONDS)
+                    } finally {
+                        if (injectThread.isAlive) injectThread.join(4_000L)
+                    }
+                }
+            }
+        }
+        controller = newController(store = customStore, scheduler = scheduler)
+        val sessionId = createClosedDeletableNeedingRebuild(controller, "fixc-newer-target")
+        targetSessionId.set(sessionId)
+        val otherSessionId = createClosedDeletableNeedingRebuild(controller, "fixc-newer-other")
+        val initialClosed = store.load(sessionId)!!
+        val otherClosed = store.load(otherSessionId)!!
+
+        refuseIncomplete.set(true)
+        val oldOverlay = initialClosed.copy(state = SessionState.INCOMPLETE, detail = "old-target-overlay")
+        newerOverlay = initialClosed.copy(state = SessionState.INCOMPLETE, detail = "newer-target-overlay")
+        val otherOverlay = otherClosed.copy(state = SessionState.INCOMPLETE, detail = "other-session-overlay")
+        saveOrOverlay(controller, oldOverlay)
+        saveOrOverlay(controller, otherOverlay)
+
+        // FINALIZING saves successfully, while a newer overlay replaces oldOverlay before lock re-entry.
+        armed.set(true)
+        invokeSettleReportOf(controller, sessionId)
+        assertTrue("Test must have injected newerOverlay after FINALIZING save", injectedNewer.get())
+
+        assertEquals("Newer overlay must not be retired by exact removal of superseded overlay", "newer-target-overlay", controller.session(sessionId)?.detail)
+        assertEquals("Other session overlay must remain untouched", "other-session-overlay", controller.session(otherSessionId)?.detail)
+
+        // Once writable, draining retries persists both preserved overlays cleanly.
+        refuseIncomplete.set(false)
+        scheduler.runOnePendingTask()
+        assertEquals("newer-target-overlay", store.load(sessionId)?.detail)
+        assertEquals("other-session-overlay", store.load(otherSessionId)?.detail)
+    }
+
     private fun awaitBlockedOnDeleteLock(thread: Thread) {
         val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
         while (System.nanoTime() < deadline) {
@@ -498,8 +710,11 @@ class SessionOverlayRetryTest {
             command.run()
         }
 
+        fun pollOnePendingTask(): Runnable? =
+            synchronized(lockObj) { if (tasks.isEmpty()) null else tasks.removeFirst() }
+
         fun runOnePendingTask(): Boolean {
-            val next = synchronized(lockObj) { if (tasks.isEmpty()) null else tasks.removeFirst() } ?: return false
+            val next = pollOnePendingTask() ?: return false
             next.run()
             return true
         }

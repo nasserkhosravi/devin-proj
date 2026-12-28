@@ -1192,19 +1192,26 @@ class SessionController internal constructor(
             if (retryExplicitly) notifyChanged()
         } else {
             val toBuild = synchronized(sessionIoLock(sessionId)) {
-                val current = readEffectiveRecord(sessionId)?.let(::withUnsavedStop)
-                    ?.takeIf { it.state != SessionState.CANCELLED && it.isVideoClosed && !isDeleted(sessionId) }
+                val effective = readEffectiveRecord(sessionId) ?: return
+                val current = withUnsavedStop(effective)
+                    .takeIf { it.state != SessionState.CANCELLED && it.isVideoClosed && !isDeleted(sessionId) }
                     ?: return
                 val candidate = clearedVideoCheckMarker(current).copy(state = SessionState.FINALIZING)
+                var savedCandidate = false
                 if (candidate != current) {
                     try {
                         store.save(candidate)
+                        savedCandidate = true
                     } catch (exception: Exception) {
                         Log.w(TAG, "Could not persist FINALIZING state of session $sessionId before report build", exception)
                     }
                 }
                 synchronized(lock) {
                     if (sessionId in deletedSessionIds) return
+                    // Retire only the exact overlay superseded by this persisted FINALIZING write.
+                    if (savedCandidate) {
+                        unsavedTerminalOverlays.remove(sessionId, effective)
+                    }
                     if (candidate.waitsOnlyForReport) {
                         finalizingSinceElapsedMs.putIfAbsent(sessionId, SystemClock.elapsedRealtime())
                     }
