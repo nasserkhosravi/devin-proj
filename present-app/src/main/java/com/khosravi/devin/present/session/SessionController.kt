@@ -155,7 +155,7 @@ class SessionController internal constructor(
     /** Decides which app is calling. Devin's own reads the package manager; a test passes a stand-in. */
     private val callerResolver: SessionCallerResolver = SessionCallerResolver(app),
     /** Says whether a closed video file can be read. Devin's own asks Android; a test decides without a file. */
-    private val videoValidator: (File, Long, Int) -> Boolean = VideoValidation::hasVideoTrack,
+    private val videoValidator: ((File, Long, Int) -> Boolean)? = null,
     /** How long a report waits after the capture stopped, for log lines still on their way to Devin. */
     private val reportDelayMs: Long = SessionReportBuilder.BUILD_DELAY_AFTER_STOP_MS,
     /** Where the report reads the rows of the client. Devin reads its log store; a test supplies rows. */
@@ -172,6 +172,8 @@ class SessionController internal constructor(
     private val fileExecutorOverride: ScheduledExecutorService? = null,
     /** Notifications for session state changes; tests can pass a subclass to count report notifications. */
     private val notificationSink: SessionNotifications = SessionNotifications(app),
+    /** Optional tri-state video validator; when omitted, a supplied [videoValidator] is used or Android's real extractor. */
+    private val videoOutcomeValidator: ((File, Long, Int) -> VideoValidationResult)? = null,
 ) {
 
     private val appPref = AppPref(app)
@@ -184,6 +186,8 @@ class SessionController internal constructor(
         reportLogSource ?: StoreLogSource(app),
         videoValidator,
         ::onVideoReconciled,
+        onVideoInconclusive = ::onVideoCheckInconclusive,
+        videoOutcomeValidator = videoOutcomeValidator,
     )
     private val mainHandler = Handler(Looper.getMainLooper())
     private val storeReader = Executors.newSingleThreadExecutor { runnable ->
@@ -193,6 +197,9 @@ class SessionController internal constructor(
     private val fileExecutor: ScheduledExecutorService = fileExecutorOverride ?: Executors.newSingleThreadScheduledExecutor { runnable ->
         Thread(runnable, "DevinSessionFiles").apply { isDaemon = true }
     }
+
+    /** Bounded retries of an inconclusive video validation, by session; guarded by [lock]. */
+    private val videoCheckRetries = HashMap<String, Int>()
 
     /** A stop that was asked for while the store could not be written, by session. */
     private val unsavedStops = HashMap<String, UnsavedStop>()
@@ -796,6 +803,9 @@ class SessionController internal constructor(
                                 unsavedTerminalOverlays.remove(sessionId, overlay)
                                 if (unsavedTerminalOverlays[sessionId] == null) finalizingSinceElapsedMs.remove(sessionId)
                             }
+                            if (overlay.reportFailure == VIDEO_CHECK_INCONCLUSIVE_DETAIL) {
+                                scheduleInconclusiveVideoRetry(sessionId)
+                            }
                         }
                     }
                 }
@@ -860,7 +870,9 @@ class SessionController internal constructor(
     }
 
     /** What the checker found when it looked at a closed video file. */
-    private class VideoReadability(val writtenBytes: Long, val readable: Boolean)
+    private class VideoReadability(val writtenBytes: Long, val outcome: VideoValidationResult) {
+        val readable: Boolean get() = outcome is VideoValidationResult.Valid
+    }
 
     /**
      * Whether the closed video file of [sessionId] can be offered to the tester. Reads the file,
@@ -871,19 +883,17 @@ class SessionController internal constructor(
         val videoFile = store.videoFile(sessionId)
         val writtenBytes = videoFile.takeIf { it.isFile }?.length() ?: 0L
         val sizeMatches = expectedSizeBytes <= 0L || writtenBytes == expectedSizeBytes
-        val readable = result.frameCount > 0 && writtenBytes > 0L && sizeMatches &&
-            runCatching { videoValidator(videoFile, expectedSizeBytes, result.frameCount) }
-                .onFailure { Log.w(TAG, "The video file of session $sessionId could not be checked", it) }
-                .getOrDefault(false)
-        return VideoReadability(writtenBytes, readable)
+        val outcome = when {
+            result.frameCount <= 0 -> VideoValidationResult.Invalid("No frames were recorded.")
+            writtenBytes <= 0L -> VideoValidationResult.Invalid("The video file is missing or empty.")
+            !sizeMatches -> VideoValidationResult.Invalid("The video size differs from its expected closed size.")
+            else -> evaluateVideoFile(videoFile, expectedSizeBytes, result.frameCount)
+        }
+        return VideoReadability(writtenBytes, outcome)
     }
 
-    /** Whether the stored video expected by [record] is present and matches what was closed. */
-    private fun storedVideoUsable(record: SessionRecord): Boolean {
-        if (record.frameCount <= 0) return false
-        val readability = readabilityOf(record.sessionId, RecordingResult.savedProgress(record), record.videoSizeBytes)
-        return readability.readable && (record.videoSizeBytes <= 0L || readability.writtenBytes == record.videoSizeBytes)
-    }
+    private fun evaluateVideoFile(file: File, expectedSizeBytes: Long, expectedFrameCount: Int): VideoValidationResult =
+        SessionReportBuilder.evaluateVideo(file, expectedSizeBytes, expectedFrameCount, videoValidator, videoOutcomeValidator)
 
     private fun expectsVideo(record: SessionRecord): Boolean = record.frameCount > 0 && (record.videoSizeBytes > 0L || record.hasVideo)
 
@@ -893,7 +903,8 @@ class SessionController internal constructor(
      */
     private fun closeVideo(record: SessionRecord, result: RecordingResult, failure: String?, reasonIfNeverStopped: StopReason, readability: VideoReadability) {
         if (record.isVideoClosed || isDeleted(record.sessionId)) return
-        val readable = readability.readable
+        val outcome = readability.outcome
+        val resolved = outcome is VideoValidationResult.Valid || outcome is VideoValidationResult.Invalid
         val closed = record.copy(
             frameCount = result.frameCount,
             firstFramePtsUs = result.firstFramePtsUs,
@@ -903,30 +914,50 @@ class SessionController internal constructor(
             captureStoppedAtUtcMs = result.captureStoppedAtUtcMs ?: record.captureStoppedAtUtcMs,
             captureStoppedNanos = result.captureStoppedNanos ?: record.captureStoppedNanos,
             encoderLag = result.encoderLag ?: record.encoderLag,
-            videoSizeBytes = if (readable) readability.writtenBytes else 0L,
+            // An inconclusive check never zeroes byte/frame metadata and never deletes the media.
+            videoSizeBytes = if (outcome !is VideoValidationResult.Invalid) readability.writtenBytes else 0L,
             videoClosed = true,
         )
         val ended = when {
+            outcome is VideoValidationResult.Inconclusive -> closed.copy(
+                state = SessionState.INCOMPLETE,
+                stopReason = closed.stopReason ?: reasonIfNeverStopped,
+                detail = failure ?: closed.detail,
+                reportFailure = VIDEO_CHECK_INCONCLUSIVE_DETAIL,
+            )
             failure != null -> closed.copy(stopReason = closed.stopReason ?: reasonIfNeverStopped, detail = failure)
-            !readable && result.frameCount > 0 -> closed.copy(detail = UNREADABLE_VIDEO_DETAIL)
+            outcome is VideoValidationResult.Invalid && result.frameCount > 0 -> closed.copy(detail = UNREADABLE_VIDEO_DETAIL)
             else -> closed
         }
-        if (!readable) store.deleteVideo(record.sessionId)
-        if (ended.frameCount == 0) {
-            // Nothing of the screen was recorded. There is no video, so there is no report to make either.
-            store.save(ended.copy(state = SessionState.CANCELLED, detail = ended.detail ?: NO_FRAME_DETAIL))
-            synchronized(lock) {
-                unsavedCompletions.remove(ended.sessionId)
-                finalizingSinceElapsedMs.remove(ended.sessionId)
+        if (outcome is VideoValidationResult.Invalid) store.deleteVideo(record.sessionId)
+        when {
+            ended.frameCount == 0 -> {
+                // Nothing of the screen was recorded. There is no video, so there is no report to make either.
+                store.save(ended.copy(state = SessionState.CANCELLED, detail = ended.detail ?: NO_FRAME_DETAIL))
+                synchronized(lock) {
+                    unsavedCompletions.remove(ended.sessionId)
+                    unsavedTerminalOverlays.remove(ended.sessionId, ended)
+                    finalizingSinceElapsedMs.remove(ended.sessionId)
+                    videoCheckRetries.remove(ended.sessionId)
+                }
             }
-        } else {
-            store.save(ended.copy(state = SessionState.FINALIZING, stopReason = ended.stopReason ?: reasonIfNeverStopped))
-            synchronized(lock) {
-                finalizingSinceElapsedMs.putIfAbsent(ended.sessionId, SystemClock.elapsedRealtime())
+            outcome is VideoValidationResult.Inconclusive -> {
+                saveOrOverlay(ended)
+                synchronized(lock) { finalizingSinceElapsedMs.remove(ended.sessionId) }
+                scheduleInconclusiveVideoRetry(record.sessionId)
             }
-            // The report waits for the lines that are still on their way to Devin.
-            reportBuilder.buildLater(ended.sessionId, reportDelayMs)
-            armStaleCheck()
+            else -> {
+                store.save(ended.copy(state = SessionState.FINALIZING, stopReason = ended.stopReason ?: reasonIfNeverStopped))
+                synchronized(lock) {
+                    unsavedCompletions.remove(ended.sessionId)
+                    unsavedTerminalOverlays.remove(ended.sessionId)
+                    finalizingSinceElapsedMs.putIfAbsent(ended.sessionId, SystemClock.elapsedRealtime())
+                    videoCheckRetries.remove(ended.sessionId)
+                }
+                // The report waits for the lines that are still on their way to Devin.
+                reportBuilder.buildLater(ended.sessionId, reportDelayMs)
+                armStaleCheck()
+            }
         }
         notifyChanged()
     }
@@ -948,12 +979,15 @@ class SessionController internal constructor(
     private fun endedRecordFor(record: SessionRecord): SessionRecord =
         if (record.state == SessionState.INCOMPLETE && record.reportFailure == null) record else record.asEnded()
 
+    private fun clearedVideoCheckMarker(record: SessionRecord): SessionRecord =
+        if (record.reportFailure == VIDEO_CHECK_INCONCLUSIVE_DETAIL) record.copy(reportFailure = null) else record
+
     /**
      * Ends a session as `READY` or `INCOMPLETE`, now that a complete artifact set describes it,
      * and posts its "report ready" notification at most once per process, after the terminal
      * record has been durably saved. Retry-completed sessions notify too.
      */
-    private fun completeSession(sessionId: String): SessionRecord? {
+    private fun completeSession(sessionId: String, knownVideoOutcome: VideoValidationResult? = null): SessionRecord? {
         if (isDeleted(sessionId)) return null
         val ended: SessionRecord
         var newlyCompleted = false
@@ -962,7 +996,7 @@ class SessionController internal constructor(
             val inUnsaved = synchronized(lock) { sessionId in unsavedCompletions }
             if ((!candidateDisk.waitsOnlyForReport && !inUnsaved) || !candidateDisk.isVideoClosed) return null
             val expectedEnded = endedRecordFor(candidateDisk)
-            if (!reportBuilder.hasValidArtifacts(candidateDisk, expectedState = expectedEnded.state)) return null
+            if (!reportBuilder.hasValidArtifacts(candidateDisk, expectedState = expectedEnded.state, knownVideoOutcome = knownVideoOutcome)) return null
 
             val currentDisk = store.load(sessionId)?.let(::withUnsavedStop) ?: return null
             val stillInUnsaved = synchronized(lock) { sessionId in unsavedCompletions }
@@ -986,7 +1020,9 @@ class SessionController internal constructor(
             synchronized(lock) {
                 unsavedCompletions.remove(sessionId)
                 unsavedTerminalOverlays.remove(sessionId)
+                videoCheckRetries.remove(sessionId)
                 finalizingSinceElapsedMs.remove(sessionId)
+                videoCheckRetries.remove(sessionId)
                 newlyCompleted = notifiedReportSessions.add(sessionId)
             }
         }
@@ -1004,36 +1040,109 @@ class SessionController internal constructor(
      * (including persisted `READY`): an unreadable or missing video is removed and the session
      * persisted `INCOMPLETE` with a reason and its report rebuilt before export.
      */
-    private fun settleReportOf(sessionId: String) {
-        val snapshot = readEffectiveRecord(sessionId) ?: return
-        if (snapshot.state == SessionState.CANCELLED || !snapshot.isVideoClosed || isDeleted(sessionId)) return
+    private fun settleReportOf(sessionId: String, retryExplicitly: Boolean = false) {
+        val initial = readEffectiveRecord(sessionId) ?: return
+        if (initial.state == SessionState.CANCELLED || !initial.isVideoClosed || isDeleted(sessionId)) return
+        val snapshot = clearedVideoCheckMarker(initial)
+        val outcome = if (expectsVideo(snapshot)) {
+            readabilityOf(sessionId, RecordingResult.savedProgress(snapshot), snapshot.videoSizeBytes).outcome
+        } else {
+            VideoValidationResult.Valid
+        }
 
-        if (expectsVideo(snapshot) && !storedVideoUsable(snapshot)) {
-            val degraded = degradeBrokenVideo(sessionId) ?: return
-            if (!isDeleted(sessionId)) {
-                reportBuilder.buildLater(sessionId, remainingDeliveryWindowMs(degraded))
-                armStaleCheck()
+        when (outcome) {
+            is VideoValidationResult.Inconclusive -> {
+                holdInconclusiveVideo(sessionId, snapshot)
+                return
             }
-            return
+            is VideoValidationResult.Invalid -> {
+                synchronized(lock) { videoCheckRetries.remove(sessionId) }
+                val degraded = degradeBrokenVideo(sessionId) ?: return
+                if (!isDeleted(sessionId)) {
+                    reportBuilder.buildLater(sessionId, remainingDeliveryWindowMs(degraded))
+                    armStaleCheck()
+                }
+                return
+            }
+            is VideoValidationResult.Valid -> {
+                synchronized(lock) { videoCheckRetries.remove(sessionId) }
+            }
         }
 
         val targetState = reportBuilder.targetEndedStateOf(snapshot)
-        val validOrAligned = reportBuilder.hasValidArtifacts(snapshot, expectedState = targetState) ||
+        val validOrAligned = reportBuilder.hasValidArtifacts(snapshot, expectedState = targetState, knownVideoOutcome = outcome) ||
             reportBuilder.alignReportWith(snapshot)
         if (validOrAligned) {
-            completeSession(sessionId)
+            completeSession(sessionId, knownVideoOutcome = outcome)
+            if (retryExplicitly) notifyChanged()
         } else {
             val current = synchronized(sessionIoLock(sessionId)) {
                 store.load(sessionId)?.let(::withUnsavedStop)
                     ?.takeIf { it.state != SessionState.CANCELLED && it.isVideoClosed && !isDeleted(sessionId) }
             } ?: return
+            val toBuild = clearedVideoCheckMarker(current).copy(state = SessionState.FINALIZING)
+            if (toBuild != current) {
+                synchronized(sessionIoLock(sessionId)) {
+                    try {
+                        store.save(toBuild)
+                    } catch (exception: Exception) {
+                        Log.w(TAG, "Could not persist FINALIZING state of session $sessionId before report build", exception)
+                    }
+                }
+            }
             synchronized(lock) {
-                if (current.waitsOnlyForReport) {
+                if (toBuild.waitsOnlyForReport) {
                     finalizingSinceElapsedMs.putIfAbsent(sessionId, SystemClock.elapsedRealtime())
                 }
             }
-            reportBuilder.buildLater(sessionId, remainingDeliveryWindowMs(current))
+            reportBuilder.buildLater(sessionId, remainingDeliveryWindowMs(toBuild))
             armStaleCheck()
+        }
+    }
+
+    /**
+     * Keeps the video and its metadata when validation could not reach a conclusion. The session
+     * sits in a non-active `INCOMPLETE` state with a `reportFailure` explaining that the video
+     * check is inconclusive: the recording slot is free, bounded automatic retries run, and the
+     * tester can retry explicitly via Build report or Share.
+     */
+    private fun holdInconclusiveVideo(sessionId: String, snapshot: SessionRecord) {
+        val toSave = if (snapshot.reportFailure == VIDEO_CHECK_INCONCLUSIVE_DETAIL && snapshot.state == SessionState.INCOMPLETE) {
+            snapshot
+        } else {
+            snapshot.copy(state = SessionState.INCOMPLETE, reportFailure = VIDEO_CHECK_INCONCLUSIVE_DETAIL)
+        }
+        synchronized(sessionIoLock(sessionId)) {
+            if (isDeleted(sessionId)) return
+            saveOrOverlay(toSave)
+        }
+        synchronized(lock) {
+            unsavedCompletions.remove(sessionId)
+            finalizingSinceElapsedMs.remove(sessionId)
+        }
+        mainHandler.removeCallbacks(staleCheckRunnable)
+        scheduleInconclusiveVideoRetry(sessionId)
+        notifyChanged()
+    }
+
+    private fun scheduleInconclusiveVideoRetry(sessionId: String) {
+        val attempt = synchronized(lock) {
+            val next = (videoCheckRetries[sessionId] ?: 0) + 1
+            if (next > MAX_INCONCLUSIVE_VIDEO_RETRIES) null else {
+                videoCheckRetries[sessionId] = next
+                next
+            }
+        } ?: return
+        fileExecutor.schedule({
+            if (!isDeleted(sessionId)) settleReportOf(sessionId)
+        }, unsavedRetryMs, java.util.concurrent.TimeUnit.MILLISECONDS)
+    }
+
+    private fun onVideoCheckInconclusive(sessionId: String) {
+        val snapshot = readEffectiveRecord(sessionId) ?: return
+        if (snapshot.state == SessionState.CANCELLED || !snapshot.isVideoClosed || isDeleted(sessionId)) return
+        if (expectsVideo(snapshot) && !snapshot.state.isActive) {
+            holdInconclusiveVideo(sessionId, snapshot)
         }
     }
 
@@ -1174,8 +1283,8 @@ class SessionController internal constructor(
     }
 
     /** Settles the report of a session on the thread that reads the files, then tells Devin's screens. */
-    private fun settleReportOffThisThread(sessionId: String) = fileExecutor.execute {
-        settleReportOf(sessionId)
+    private fun settleReportOffThisThread(sessionId: String, retryExplicitly: Boolean = false) = fileExecutor.execute {
+        settleReportOf(sessionId, retryExplicitly = retryExplicitly)
         notifyChanged()
     }
 
@@ -1218,6 +1327,10 @@ class SessionController internal constructor(
                         val fresh = readEffectiveRecord(record.sessionId)?.takeIf { it.state == SessionState.FINALIZING } ?: return@forEach
                         synchronized(lock) { finalizingSinceElapsedMs.remove(record.sessionId) }
                         if (fresh.isVideoClosed) {
+                            if (fresh.reportFailure == VIDEO_CHECK_INCONCLUSIVE_DETAIL) {
+                                settleReportOf(record.sessionId)
+                                return@forEach
+                            }
                             val timedOut = fresh.copy(state = SessionState.INCOMPLETE, reportFailure = REPORT_TIMEOUT_DETAIL)
                             saveOrOverlay(timedOut)
                             timedOutVideoClosed = true
@@ -1344,6 +1457,7 @@ class SessionController internal constructor(
                 unsavedCloses.remove(sessionId)
                 unsavedCompletions.remove(sessionId)
                 unsavedTerminalOverlays.remove(sessionId)
+                videoCheckRetries.remove(sessionId)
                 finalizingSinceElapsedMs.remove(sessionId)
                 notifiedReportSessions.remove(sessionId)
             }
@@ -1374,7 +1488,13 @@ class SessionController internal constructor(
      */
     fun buildReport(sessionId: String) {
         val record = session(sessionId) ?: return
-        if (!record.state.isOver || !record.isVideoClosed || reportBuilder.summary(sessionId) != null) return
+        if (!record.state.isOver || !record.isVideoClosed) return
+        if (reportBuilder.summary(sessionId) != null) return
+        if (record.reportFailure == VIDEO_CHECK_INCONCLUSIVE_DETAIL) {
+            synchronized(lock) { videoCheckRetries.remove(sessionId) }
+            settleReportOffThisThread(sessionId, retryExplicitly = true)
+            return
+        }
         reportBuilder.buildNow(sessionId)
     }
 
@@ -1386,7 +1506,31 @@ class SessionController internal constructor(
      *
      * @throws SessionExportException when the session cannot be shared; the message says which file is missing
      */
-    fun sharePackage(record: SessionRecord): File = reportBuilder.export(record.sessionId, reconcileVideo = true)
+    fun sharePackage(record: SessionRecord): File {
+        val current = session(record.sessionId)
+        if (current != null && current.reportFailure == VIDEO_CHECK_INCONCLUSIVE_DETAIL && !current.state.isActive) {
+            val probe = current.copy(reportFailure = null)
+            val outcome = if (expectsVideo(probe)) {
+                readabilityOf(current.sessionId, RecordingResult.savedProgress(probe), probe.videoSizeBytes).outcome
+            } else {
+                VideoValidationResult.Valid
+            }
+            when (outcome) {
+                is VideoValidationResult.Inconclusive ->
+                    throw SessionExportException(SessionReportBuilder.INCONCLUSIVE_VIDEO_EXPORT_MESSAGE)
+                is VideoValidationResult.Invalid -> {
+                    val degraded = degradeBrokenVideo(current.sessionId)
+                    if (degraded != null) reportBuilder.buildLater(current.sessionId, 0L)
+                    return reportBuilder.export(current.sessionId, reconcileVideo = true)
+                }
+                is VideoValidationResult.Valid -> {
+                    settleReportOf(current.sessionId, retryExplicitly = true)
+                    return reportBuilder.export(current.sessionId, reconcileVideo = true)
+                }
+            }
+        }
+        return reportBuilder.export(record.sessionId, reconcileVideo = true)
+    }
 
     /** Shows, updates or removes Devin's "Record session" notification to match the settings. */
     fun updateStartNotification() {
@@ -1466,6 +1610,8 @@ class SessionController internal constructor(
         private const val UNREADABLE_VIDEO_DETAIL = "The video file could not be read, so it was removed. The report covers the log lines of the recording."
 
         private const val REPORT_TIMEOUT_DETAIL = "The report was not completed in time."
+        internal const val VIDEO_CHECK_INCONCLUSIVE_DETAIL = "The video could not be fully checked yet. The file is kept; tap Build report or Share to check it again."
+        private const val MAX_INCONCLUSIVE_VIDEO_RETRIES = 3
         private const val RECORDER_TIMEOUT_DETAIL = "The recorder stopped before the video file was closed."
 
         /** How long to wait before saving again a stop or an end of a video that the store could not take. */

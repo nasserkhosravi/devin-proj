@@ -318,9 +318,12 @@ internal class SessionReportBuilder(
     private val onBuilt: (String) -> Unit,
     private val onFailed: (String, String) -> Unit,
     private val logSource: SessionLogSource = StoreLogSource(context),
-    private val videoValidator: (File, Long, Int) -> Boolean = VideoValidation::hasVideoTrack,
+    private val videoValidator: ((File, Long, Int) -> Boolean)? = null,
     /** Clears in-memory unsaved completion markers once a degraded `INCOMPLETE` record is saved to disk. */
     private val onVideoReconciled: ((String) -> Unit)? = null,
+    /** Called when a background build meets an inconclusive video check instead of producing a wrong report. */
+    private val onVideoInconclusive: ((String) -> Unit)? = null,
+    private val videoOutcomeValidator: ((File, Long, Int) -> VideoValidationResult)? = null,
 ) {
 
     private val sessionLocks = ConcurrentHashMap<String, Any>()
@@ -397,7 +400,12 @@ internal class SessionReportBuilder(
      * off the main thread.
      */
     fun build(record: SessionRecord): JSONObject = synchronized(lockFor(record.sessionId)) {
-        val ended = if (record.state == SessionState.INCOMPLETE && record.reportFailure == null) record else record.asEnded()
+        val cleared = if (record.reportFailure == SessionController.VIDEO_CHECK_INCONCLUSIVE_DETAIL) {
+            record.copy(reportFailure = null)
+        } else {
+            record
+        }
+        val ended = if (cleared.state == SessionState.INCOMPLETE && cleared.reportFailure == null) cleared else cleared.asEnded()
         val selection = select(ended)
         val har = buildHar(selection).toString(2)
         val harSha256 = sha256Hex(har.toByteArray(Charsets.UTF_8))
@@ -429,9 +437,33 @@ internal class SessionReportBuilder(
      */
     fun export(sessionId: String, reconcileVideo: Boolean): File = synchronized(lockFor(sessionId)) {
         var stored = store.load(sessionId) ?: throw SessionExportException("The session is no longer stored.")
+        if (stored.reportFailure == SessionController.VIDEO_CHECK_INCONCLUSIVE_DETAIL) {
+            val probeOutcome = if (expectsVideo(stored)) videoCheckOutcome(stored) else VideoValidationResult.Valid
+            if (probeOutcome is VideoValidationResult.Inconclusive) {
+                throw SessionExportException(INCONCLUSIVE_VIDEO_EXPORT_MESSAGE)
+            }
+            if (probeOutcome is VideoValidationResult.Valid) {
+                val cleared = stored.copy(reportFailure = null)
+                try {
+                    store.save(cleared)
+                    stored = cleared
+                } catch (exception: Exception) {
+                    throw SessionExportException("The session state could not be saved after checking its video: ${exception.message}")
+                }
+            }
+        }
         if (stored.state == SessionState.CANCELLED) throw SessionExportException("The session has not ended.")
         if (!stored.isVideoClosed) throw SessionExportException("The video of the session was not closed.")
-        if (reconcileVideo && expectsVideo(stored) && !isVideoUsable(stored)) {
+        var knownVideoOutcome: VideoValidationResult? = null
+        if (expectsVideo(stored)) {
+            val outcome = videoCheckOutcome(stored)
+            if (outcome is VideoValidationResult.Inconclusive) {
+                onVideoInconclusive?.invoke(sessionId)
+                throw SessionExportException(INCONCLUSIVE_VIDEO_EXPORT_MESSAGE)
+            }
+            if (outcome is VideoValidationResult.Valid) knownVideoOutcome = outcome
+        }
+        if (reconcileVideo && expectsVideo(stored) && knownVideoOutcome !is VideoValidationResult.Valid) {
             try {
                 store.deleteVideo(sessionId)
             } catch (exception: Exception) {
@@ -454,7 +486,7 @@ internal class SessionReportBuilder(
             stored = store.load(sessionId) ?: throw SessionExportException("The session is no longer stored.")
         }
         if (stored.waitsOnlyForReport) {
-            if (hasValidArtifacts(stored, expectedState = expectedExportStateOf(stored)) || alignReportWith(stored)) {
+            if (hasValidArtifacts(stored, expectedState = expectedExportStateOf(stored), knownVideoOutcome = knownVideoOutcome) || alignReportWith(stored)) {
                 onBuilt(sessionId)
             } else if (stored.state.isOver) {
                 try {
@@ -474,7 +506,7 @@ internal class SessionReportBuilder(
             throw SessionExportException("The session state could not be saved with its report: ${stored.reportFailure}")
         }
         val expectedState = expectedExportStateOf(stored)
-        val initialCheck = validateArtifacts(stored, expectedState = expectedState)
+        val initialCheck = validateArtifacts(stored, expectedState = expectedState, knownVideoOutcome = knownVideoOutcome)
         if (initialCheck is ArtifactValidation.Invalid) {
             if (!alignReportWith(stored) && initialCheck.rebuildableReportOnly) {
                 try {
@@ -487,7 +519,7 @@ internal class SessionReportBuilder(
                 stored = store.load(sessionId) ?: stored
             }
         }
-        checkFilesOf(stored)
+        checkFilesOf(stored, knownVideoOutcome)
         return zip(stored)
     }
 
@@ -500,12 +532,17 @@ internal class SessionReportBuilder(
     private fun expectsVideo(record: SessionRecord): Boolean =
         record.frameCount > 0 && (record.videoSizeBytes > 0L || record.hasVideo)
 
-    private fun isVideoUsable(record: SessionRecord): Boolean {
+    private fun isVideoUsable(record: SessionRecord): Boolean = videoCheckOutcome(record) is VideoValidationResult.Valid
+
+    private fun videoCheckOutcome(record: SessionRecord): VideoValidationResult {
         val videoFile = store.videoFile(record.sessionId)
-        val length = videoFile.takeIf { it.isFile }?.length() ?: 0L
-        if (length == 0L) return false
-        if (record.videoSizeBytes > 0L && length != record.videoSizeBytes) return false
-        return runCatching { videoValidator(videoFile, record.videoSizeBytes, record.frameCount) }.getOrDefault(false)
+        if (!videoFile.isFile) return VideoValidationResult.Invalid("$VIDEO_FILE is missing.")
+        val length = videoFile.length()
+        if (length == 0L) return VideoValidationResult.Invalid("$VIDEO_FILE is empty.")
+        if (record.videoSizeBytes > 0L && length != record.videoSizeBytes) {
+            return VideoValidationResult.Invalid("$VIDEO_FILE size does not match its closed size.")
+        }
+        return evaluateVideo(videoFile, record.videoSizeBytes, record.frameCount, videoValidator, videoOutcomeValidator)
     }
 
     private fun degradedVideoRecord(record: SessionRecord): SessionRecord = record.copy(
@@ -535,7 +572,7 @@ internal class SessionReportBuilder(
         val aligned = JSONObject(report.toString()).apply {
             put("session", target.toJson())
         }
-        if (validateParsedArtifacts(aligned, record, expectedState = target.state) !is ArtifactValidation.Valid) {
+        if (validateParsedArtifacts(aligned, record, expectedState = target.state, knownVideoOutcome = null) !is ArtifactValidation.Valid) {
             return false
         }
         writeAtomically(file, aligned.toString(2))
@@ -553,7 +590,7 @@ internal class SessionReportBuilder(
             return false
         }
         val sessionId = record.sessionId
-        if (expectsVideo(record) && !isVideoUsable(record)) return false
+        if (expectsVideo(record) && videoCheckOutcome(record) !is VideoValidationResult.Valid) return false
         val video = store.videoFile(sessionId)
         return store.reportFile(sessionId).isFile && store.harFile(sessionId).isFile &&
             (!record.hasVideo || video.isFile && video.length() > 0L)
@@ -595,13 +632,14 @@ internal class SessionReportBuilder(
      * Validates the complete shareable artifact set (`report.json`, `network.har`, and
      * `screen.mp4` when expected) against [record]'s durable state.
      */
-    private fun checkFilesOf(record: SessionRecord) {
+    private fun checkFilesOf(record: SessionRecord, knownVideoOutcome: VideoValidationResult? = null) {
         if (record.reportFailure != null) {
             throw SessionExportException("The session state could not be saved with its report: ${record.reportFailure}")
         }
-        when (val validation = validateArtifacts(record, expectedState = expectedExportStateOf(record))) {
+        when (val validation = validateArtifacts(record, expectedState = expectedExportStateOf(record), knownVideoOutcome = knownVideoOutcome)) {
             ArtifactValidation.Valid -> Unit
             is ArtifactValidation.Invalid -> throw SessionExportException(validation.message)
+            is ArtifactValidation.InconclusiveVideo -> throw SessionExportException(validation.message.ifBlank { INCONCLUSIVE_VIDEO_EXPORT_MESSAGE })
         }
     }
 
@@ -617,22 +655,35 @@ internal class SessionReportBuilder(
      * `report.json`, companion `network.har` identity and request inventory, and `screen.mp4`
      * readability when video is expected.
      */
-    fun hasValidArtifacts(record: SessionRecord, expectedState: SessionState = record.asEnded().state): Boolean =
-        validateArtifacts(record, expectedState) is ArtifactValidation.Valid
+    fun hasValidArtifacts(
+        record: SessionRecord,
+        expectedState: SessionState = record.asEnded().state,
+        knownVideoOutcome: VideoValidationResult? = null,
+    ): Boolean = validateArtifacts(record, expectedState, knownVideoOutcome) is ArtifactValidation.Valid
 
     private sealed interface ArtifactValidation {
         object Valid : ArtifactValidation
         class Invalid(val message: String, val rebuildableReportOnly: Boolean = false) : ArtifactValidation
+        class InconclusiveVideo(val message: String) : ArtifactValidation
     }
 
-    private fun validateArtifacts(record: SessionRecord, expectedState: SessionState): ArtifactValidation {
+    private fun validateArtifacts(
+        record: SessionRecord,
+        expectedState: SessionState,
+        knownVideoOutcome: VideoValidationResult? = null,
+    ): ArtifactValidation {
         val reportFile = store.reportFile(record.sessionId)
         val report = reportFile.takeIf { it.isFile }?.let(::readReport)
             ?: return ArtifactValidation.Invalid("$REPORT_FILE is missing or cannot be read.", rebuildableReportOnly = true)
-        return validateParsedArtifacts(report, record, expectedState)
+        return validateParsedArtifacts(report, record, expectedState, knownVideoOutcome)
     }
 
-    private fun validateParsedArtifacts(report: JSONObject, record: SessionRecord, expectedState: SessionState): ArtifactValidation {
+    private fun validateParsedArtifacts(
+        report: JSONObject,
+        record: SessionRecord,
+        expectedState: SessionState,
+        knownVideoOutcome: VideoValidationResult?,
+    ): ArtifactValidation {
         val sessionId = record.sessionId
         if (SessionReportSummary.parse(report) == null) {
             return ArtifactValidation.Invalid("$REPORT_FILE is incomplete or cannot be read.", rebuildableReportOnly = true)
@@ -682,9 +733,15 @@ internal class SessionReportBuilder(
         if (harCheck !is ArtifactValidation.Valid) return harCheck
 
         if (expectedHasVideo) {
-            if (!isVideoUsable(record)) {
-                val present = store.videoFile(sessionId).let { it.isFile && it.length() > 0L }
-                return ArtifactValidation.Invalid(if (present) "$VIDEO_FILE cannot be read." else "$VIDEO_FILE is missing.")
+            when (val outcome = knownVideoOutcome ?: videoCheckOutcome(record)) {
+                is VideoValidationResult.Valid -> Unit
+                is VideoValidationResult.Inconclusive -> return ArtifactValidation.InconclusiveVideo(
+                    outcome.reason.ifBlank { INCONCLUSIVE_VIDEO_EXPORT_MESSAGE },
+                )
+                is VideoValidationResult.Invalid -> {
+                    val present = store.videoFile(sessionId).let { it.isFile && it.length() > 0L }
+                    return ArtifactValidation.Invalid(if (present) "$VIDEO_FILE cannot be read." else "$VIDEO_FILE is missing.")
+                }
             }
         }
         return ArtifactValidation.Valid
@@ -1438,6 +1495,40 @@ internal class SessionReportBuilder(
 
         private const val VIDEO_FILE = "screen.mp4"
         private const val VIDEO_UNREADABLE_DETAIL = "The video file could not be read, so it was removed. The report covers the log lines of the recording."
+        internal const val INCONCLUSIVE_VIDEO_EXPORT_MESSAGE = "The video of this session could not be fully checked yet. Its file is kept; try again in a moment."
+
+        /** Evaluates a video file with an injected tri-state checker, legacy boolean checker, or the real Android extractor. */
+        fun evaluateVideo(
+            file: File,
+            expectedSizeBytes: Long,
+            expectedFrameCount: Int,
+            booleanValidator: ((File, Long, Int) -> Boolean)?,
+            outcomeValidator: ((File, Long, Int) -> VideoValidationResult)?,
+        ): VideoValidationResult {
+            outcomeValidator?.let { validator ->
+                return try {
+                    validator(file, expectedSizeBytes, expectedFrameCount)
+                } catch (oom: OutOfMemoryError) {
+                    VideoValidationResult.Inconclusive("Video checker ran out of memory.")
+                } catch (exception: Exception) {
+                    VideoValidationResult.Inconclusive("Video checker failed temporarily: ${exception.message}")
+                }
+            }
+            booleanValidator?.let { validator ->
+                return try {
+                    if (validator(file, expectedSizeBytes, expectedFrameCount)) {
+                        VideoValidationResult.Valid
+                    } else {
+                        VideoValidationResult.Invalid("Video failed the injected readability check.")
+                    }
+                } catch (oom: OutOfMemoryError) {
+                    VideoValidationResult.Inconclusive("Video checker ran out of memory.")
+                } catch (exception: Exception) {
+                    VideoValidationResult.Inconclusive("Video checker failed temporarily: ${exception.message}")
+                }
+            }
+            return VideoValidation.validate(file, expectedSizeBytes, expectedFrameCount)
+        }
         private const val HAR_FILE = "network.har"
         private const val REPORT_FILE = "report.json"
         private val ZIP_CONTENT = setOf(HAR_FILE, REPORT_FILE)
