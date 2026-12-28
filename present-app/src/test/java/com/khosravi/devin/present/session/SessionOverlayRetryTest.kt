@@ -408,10 +408,18 @@ class SessionOverlayRetryTest {
                     current != null && (current.state == SessionState.FINALIZING || current.state == SessionState.READY || current.state == SessionState.INCOMPLETE),
                 )
                 // Clean up winner session so next attempt starts with no active session.
-                if (current?.state == SessionState.FINALIZING) {
-                    store.save(current.copy(state = SessionState.INCOMPLETE))
+                // Use `racingStore` (same `@Synchronized` monitor as the controller's store writes) and hold
+                // `sessionIoLock` so no background save/delete can race `session.json.tmp` rename.
+                synchronized(sessionIoLockOf(controller, sessionId)) {
+                    if (store.load(sessionId)?.state == SessionState.FINALIZING) {
+                        racingStore.load(sessionId)?.let { latest ->
+                            if (latest.state == SessionState.FINALIZING) {
+                                racingStore.save(latest.copy(state = SessionState.INCOMPLETE))
+                            }
+                        }
+                    }
+                    assertTrue("Attempt $attempt: winner session must be deletable during cleanup", controller.delete(sessionId))
                 }
-                assertTrue(controller.delete(sessionId))
             }
         }
         assertTrue("Expected at least one ordering to be exercised (deleteWins=$deleteWinsCount, rebuildWins=$rebuildWinsCount)", deleteWinsCount + rebuildWinsCount == 20)
