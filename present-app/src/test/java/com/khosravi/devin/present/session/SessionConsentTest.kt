@@ -75,17 +75,25 @@ class SessionConsentTest {
     }
 
     /** Opens the request screen the way a client app does: for [requestId], and with nothing else. */
-    private fun openRequestScreen(requestId: String?, configure: Intent.() -> Unit = {}): ActivityController<SessionRequestActivity> =
-        Robolectric.buildActivity(
+    private fun openRequestScreen(requestId: String?, configure: Intent.() -> Unit = {}): ActivityController<SessionRequestActivity> {
+        val controllerToUse = controller
+        val screen = Robolectric.buildActivity(
             SessionRequestActivity::class.java,
             Intent(app, SessionRequestActivity::class.java).apply {
                 putExtra(KEY_REQUEST_ID, requestId)
                 configure()
             },
-        ).setup()
+        ).apply { get().controllerOverride = controllerToUse }.setup()
+        // Do not consume nextStartedActivityForResult while polling: assertions read it below.
+        awaitMain {
+            screen.get().isFinishing ||
+                controllerToUse.sessions().any { it.consentShownAtUtcMs != null }
+        }
+        return screen
+    }
 
     private fun openStartScreen(configure: Intent.() -> Unit = {}): ActivityController<SessionStartActivity> =
-        Robolectric.buildActivity(SessionStartActivity::class.java, Intent(app, SessionStartActivity::class.java).apply(configure)).setup().also { screen ->
+        Robolectric.buildActivity(SessionStartActivity::class.java, Intent(app, SessionStartActivity::class.java).apply(configure)).apply { get().controllerOverride = controller }.setup().also { screen ->
             val deadline = System.nanoTime() + 2_000_000_000L
             while (!screen.get().isFinishing && controller.activeSession()?.consentShownAtUtcMs == null && System.nanoTime() < deadline) {
                 shadowOf(android.os.Looper.getMainLooper()).idle()
@@ -95,6 +103,21 @@ class SessionConsentTest {
         }
 
     private fun record(sessionId: String): SessionRecord = controller.session(sessionId)!!
+
+    /** Bounded main-looper polling so async callbacks posted to the main thread are observed deterministically. */
+    private fun awaitMain(condition: () -> Boolean): Boolean {
+        val deadline = System.nanoTime() + 3_000_000_000L
+        while (System.nanoTime() < deadline) {
+            shadowOf(android.os.Looper.getMainLooper()).idle()
+            if (condition()) {
+                shadowOf(android.os.Looper.getMainLooper()).idle()
+                return true
+            }
+            Thread.sleep(10L)
+        }
+        shadowOf(android.os.Looper.getMainLooper()).idle()
+        return condition()
+    }
 
     /**
      * Android hands the answer of a started activity to this screen. Robolectric keeps the prompts
@@ -161,6 +184,7 @@ class SessionConsentTest {
         val sessionId = startShakeSession()
         val screen = openRequestScreen(REQUEST_ID)
         assertNotNull("The accepted request did not open the prompt", shadowOf(screen.get()).nextStartedActivityForResult)
+        assertTrue(awaitMain { record(sessionId).consentShownAtUtcMs != null })
         val taken = record(sessionId)
 
         // The same request arrives again, as when the client app sent it twice.
@@ -195,7 +219,7 @@ class SessionConsentTest {
         screen.newIntent(Intent(app, SessionRequestActivity::class.java).putExtra(KEY_REQUEST_ID, secondId))
 
         // The open screen steps aside for a new one, which asks for the new session.
-        assertTrue("The screen of the ended session stayed open", screen.get().isFinishing)
+        assertTrue("The screen of the ended session stayed open", awaitMain { screen.get().isFinishing })
         val reopened = shadowOf(screen.get()).nextStartedActivity
         assertNotNull("No new screen was opened for the request", reopened)
         assertEquals(SessionRequestActivity::class.java.name, reopened!!.component!!.className)
@@ -203,7 +227,8 @@ class SessionConsentTest {
         assertEquals(SessionState.PENDING_CONSENT, record(second).state)
         assertNull("The screen that stepped aside asked for the new session", record(second).consentShownAtUtcMs)
 
-        val fresh = Robolectric.buildActivity(SessionRequestActivity::class.java, reopened).setup()
+        val fresh = Robolectric.buildActivity(SessionRequestActivity::class.java, reopened).apply { get().controllerOverride = controller }.setup()
+        assertTrue(awaitMain { fresh.get().isFinishing || record(second).consentShownAtUtcMs != null })
         assertNotNull("The new screen opened no prompt", shadowOf(fresh.get()).nextStartedActivityForResult)
         assertEquals(second, controller.activeSession()!!.sessionId)
     }
@@ -251,7 +276,7 @@ class SessionConsentTest {
         val recreated = screen.get()
         answer(recreated, prompt, Activity.RESULT_CANCELED, null)
 
-        assertEquals(SessionState.CANCELLED, record(sessionId).state)
+        assertTrue(awaitMain { record(sessionId).state == SessionState.CANCELLED })
         assertEquals(StopReason.CONSENT_DENIED, record(sessionId).stopReason)
         assertTrue(recreated.isFinishing)
     }
@@ -262,12 +287,18 @@ class SessionConsentTest {
         val screen = openRequestScreen(REQUEST_ID)
         val prompt = shadowOf(screen.get()).nextStartedActivityForResult!!
 
+        // Save state explicitly while the prompt is open so recreation restores the restored-session path.
+        screen.saveInstanceState(Bundle())
         screen.recreate()
+        val restoredOk = awaitMain { !screen.get().isFinishing }
+        assertTrue(restoredOk)
         // The recreated screen did not ask again: Android's prompt is still the one started before.
         assertNull(shadowOf(screen.get()).nextStartedActivityForResult)
         answer(screen.get(), prompt, Activity.RESULT_OK, Intent("screen-capture-permission"))
 
         // The recreated screen asked for Devin's recording service, for the same session.
+        val hasService = awaitMain { shadowOf(app).peekNextStartedService() != null }
+        org.junit.Assert.assertTrue("hasService=$hasService state=${record(sessionId)} finishing=${screen.get().isFinishing}", hasService)
         val service = shadowOf(app).nextStartedService
         assertNotNull("The recording service was not asked to start", service)
         assertEquals(sessionId, service!!.getStringExtra(EXTRA_SESSION_ID))
@@ -308,7 +339,7 @@ class SessionConsentTest {
 
         screen.get().onBackPressedDispatcher.onBackPressed()
 
-        assertEquals(SessionState.CANCELLED, record(sessionId).state)
+        assertTrue(awaitMain { record(sessionId).state == SessionState.CANCELLED })
         assertEquals(StopReason.USER, record(sessionId).stopReason)
         assertNull(controller.activeSession())
         assertTrue(screen.get().isFinishing)
@@ -358,7 +389,7 @@ class SessionConsentTest {
             }
         }.apply { isDaemon = true; start() }
 
-        val screen = Robolectric.buildActivity(SessionStartActivity::class.java, Intent(app, SessionStartActivity::class.java)).setup()
+        val screen = Robolectric.buildActivity(SessionStartActivity::class.java, Intent(app, SessionStartActivity::class.java)).apply { get().controllerOverride = slowController }.setup()
         watchdog.interrupt()
 
         assertFalse("SessionStartActivity.onCreate blocked the main thread waiting for client lookup", blockedMainThread.get())

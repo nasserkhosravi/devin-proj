@@ -53,12 +53,21 @@ import com.khosravi.devin.present.uikit.theme.spacing
  */
 abstract class SessionConsentActivity : BaseActivity() {
 
-    protected val controller by lazy { SessionController.get(application as android.app.Application) }
+    protected open val controller: SessionController
+        get() = controllerOverride ?: SessionController.get(application as android.app.Application)
+
+    /** Test seam so Robolectric screens can share a single store/controller with assertions. */
+    internal var controllerOverride: SessionController? = null
 
     private var record by mutableStateOf<SessionRecord?>(null)
     protected var appLabel by mutableStateOf("")
     private var notificationsEnabled by mutableStateOf(true)
     private var loadingSession by mutableStateOf(false)
+
+    /** Monotonic token: only the latest acquisition/lookup may touch this activity instance. */
+    private var acquisitionGeneration = 0L
+    private var pendingRestoredSessionId: String? = null
+    private var disposed = false
 
     // Leaving the screen before Android's prompt opens gives the session back. While the prompt
     // is open, back does nothing here: the prompt is Android's, and its answer ends this screen.
@@ -75,6 +84,9 @@ abstract class SessionConsentActivity : BaseActivity() {
             leaveScreenCallback.isEnabled = !promptIsOpen
         }
 
+    /** True once a prompt was opened for [record]; only that prompt's answer may be handled. */
+    private var openedPromptForSessionId: String? = null
+
     private val consentLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult(),
     ) { result ->
@@ -89,40 +101,50 @@ abstract class SessionConsentActivity : BaseActivity() {
      * The session to ask consent for, or `null` when there is nothing left to ask for. A screen
      * that returns `null` says why before it does.
      */
-    protected abstract fun takeSession(intent: Intent?): SessionRecord?
+    protected open fun takeSession(intent: Intent?): SessionRecord? = null
 
     /**
-     * Optional non-blocking session acquisition for screens that would otherwise query providers
-     * or storage on the main thread. Returns `true` when acquisition was scheduled asynchronously.
+     * Non-blocking session acquisition. The default implementation runs [takeSession] on
+     * Devin's store reader and delivers on the main thread, so screens never block main on storage.
+     * Returns `false` only when a subclass handles acquisition itself and returns `true`.
      */
-    protected open fun takeSessionAsync(intent: Intent?, onResolved: (SessionRecord?) -> Unit): Boolean = false
+    protected open fun takeSessionAsync(intent: Intent?, onResolved: (SessionRecord?) -> Unit): Boolean {
+        controller.runStoreWorkAsync {
+            val taken = try {
+                takeSession(intent)
+            } catch (exception: Exception) {
+                null
+            }
+            controller.postToMain { onResolved(taken) }
+        }
+        return true
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        val generation = ++acquisitionGeneration
         val restoredId = savedInstanceState?.getString(STATE_SESSION_ID)
+        pendingRestoredSessionId = restoredId
         if (restoredId != null) {
-            val current = controller.session(restoredId)
-            if (current?.state != SessionState.PENDING_CONSENT) {
-                finish()
-                return
+            loadingSession = true
+            controller.isPendingConsentAsync(restoredId) { current ->
+                if (disposed || generation != acquisitionGeneration) return@isPendingConsentAsync
+                loadingSession = false
+                if (current == null) {
+                    finish()
+                    return@isPendingConsentAsync
+                }
+                pendingRestoredSessionId = null
+                record = current
+                waitingForConsent = savedInstanceState.getBoolean(STATE_WAITING_FOR_CONSENT)
+                if (waitingForConsent) openedPromptForSessionId = current.sessionId
+                appLabel = clientLabel(current.clientPackage)
             }
-            record = current
-            waitingForConsent = savedInstanceState.getBoolean(STATE_WAITING_FOR_CONSENT)
-            appLabel = clientLabel(current.clientPackage)
-        } else if (takeSessionAsync(intent, ::onAsyncSessionTaken)) {
+        } else if (takeSessionAsync(intent) { taken -> onAsyncSessionTaken(generation, taken) }) {
             loadingSession = true
         } else {
-            val taken = takeSession(intent)
-            if (taken == null) {
-                finish()
-                return
-            }
-            record = taken
-            appLabel = clientLabel(taken.clientPackage)
-            if (taken.source == SessionSource.SHAKE) {
-                // Record immediately: Android's prompt opens with no screen of Devin in between.
-                askForConsent()
-            }
+            loadingSession = false
+            finish()
         }
         refreshNotificationState()
         onBackPressedDispatcher.addCallback(this, leaveScreenCallback)
@@ -141,16 +163,21 @@ abstract class SessionConsentActivity : BaseActivity() {
         }
     }
 
-    private fun onAsyncSessionTaken(taken: SessionRecord?) {
-        loadingSession = false
-        if (isFinishing || isDestroyed) {
-            if (taken != null) controller.requestStop(taken.sessionId, StopReason.USER)
+    private fun onAsyncSessionTaken(generation: Long, taken: SessionRecord?) {
+        // A callback from an older or superseded acquisition must never touch the newer request.
+        // Note: the activity's own async take is what claimed `taken` (consentShownAtUtcMs was
+        // stamped by this take), so releasing an obsolete callback cannot cancel a request that
+        // belongs to another live screen unless that other screen already advanced it.
+        if (disposed || generation != acquisitionGeneration || isFinishing || isDestroyed) {
+            if (taken != null) releaseOrphanedTake(taken)
             return
         }
+        loadingSession = false
         if (taken == null) {
             finish()
             return
         }
+        pendingRestoredSessionId = null
         record = taken
         appLabel = clientLabel(taken.clientPackage)
         if (taken.source == SessionSource.SHAKE) {
@@ -158,8 +185,25 @@ abstract class SessionConsentActivity : BaseActivity() {
         }
     }
 
+    /**
+     * A take that was claimed by this screen but arrived after the screen moved on or died:
+     * give it back only if it is still in the consent-waiting state (never stop a recording
+     * that another screen has already started or ended).
+     */
+    private fun releaseOrphanedTake(taken: SessionRecord) {
+        // Release via the consent-denied transition (which only touches PENDING_CONSENT records),
+        // never requestStop, so a newer owner that already started recording is never stopped.
+        controller.cancelPendingConsentAsync(taken.sessionId)
+    }
+
+    override fun onDestroy() {
+        disposed = true
+        acquisitionGeneration++
+        super.onDestroy()
+    }
+
     override fun onSaveInstanceState(outState: Bundle) {
-        outState.putString(STATE_SESSION_ID, record?.sessionId)
+        outState.putString(STATE_SESSION_ID, record?.sessionId ?: pendingRestoredSessionId)
         outState.putBoolean(STATE_WAITING_FOR_CONSENT, waitingForConsent)
         super.onSaveInstanceState(outState)
     }
@@ -178,9 +222,27 @@ abstract class SessionConsentActivity : BaseActivity() {
      */
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
-        if (record?.let { controller.session(it.sessionId) }?.state == SessionState.PENDING_CONSENT) return
-        finish()
-        startActivity(intent)
+        val currentSessionId = record?.sessionId ?: pendingRestoredSessionId
+        val generation = ++acquisitionGeneration
+        controller.evaluateNewIntentAsync(currentSessionId, intent) { decision ->
+            if (disposed || isFinishing || isDestroyed || generation != acquisitionGeneration) return@evaluateNewIntentAsync
+            when (decision) {
+                is SessionController.ConsentIntentDecision.KeepCurrent -> {
+                    // Current session is still waiting for consent: keep it, ignore duplicate/stale intents.
+                }
+                is SessionController.ConsentIntentDecision.Replace -> {
+                    // If an acquisition was still in flight for a session that never landed, release it safely.
+                    val pendingRecord = record
+                    record = null
+                    pendingRestoredSessionId = null
+                    if (pendingRecord != null && pendingRecord.consentShownAtUtcMs != null) {
+                        releaseOrphanedTake(pendingRecord)
+                    }
+                    finish()
+                    startActivity(decision.intent)
+                }
+            }
+        }
     }
 
     private fun askForConsent() {
@@ -189,40 +251,64 @@ abstract class SessionConsentActivity : BaseActivity() {
             // A new permission is requested every time: Android's answer counts for one session only.
             val manager = getSystemService(MEDIA_PROJECTION_SERVICE) as android.media.projection.MediaProjectionManager
             waitingForConsent = true
+            openedPromptForSessionId = current.sessionId
             consentLauncher.launch(manager.createScreenCaptureIntent())
         } catch (exception: Exception) {
-            controller.onConsentDenied(current.sessionId, declined = false)
+            controller.onConsentDeniedAsync(current.sessionId, declined = false)
             Toast.makeText(this, R.string.session_recording_not_started, Toast.LENGTH_LONG).show()
             finish()
         }
     }
 
     private fun onConsentResult(resultCode: Int, data: Intent?) {
+        // Ignore answers when this screen no longer tracks a prompt (e.g. after stepping aside for a
+        // new intent, or after cancel). A recreated screen restores openedPromptForSessionId once its
+        // async lookup lands; an answer arriving before that is ignored and the session is left for its
+        // own consent timeout or explicit close, never cancelling a different/newer request.
+        if (openedPromptForSessionId == null || openedPromptForSessionId != record?.sessionId) {
+            if (record == null) finish()
+            return
+        }
         val current = record ?: return finish()
+        record = null
+        openedPromptForSessionId = null
         if (resultCode == Activity.RESULT_OK && data != null) {
-            val granted = controller.onConsentGranted(current.sessionId)
-            if (granted != null) {
-                try {
-                    RecordingService.start(this, granted, resultCode, data)
-                    // Started from Devin: the app under test comes to the front for the tester.
-                    if (granted.source == SessionSource.NOTIFICATION) openClient(granted.clientPackage)
-                } catch (exception: Exception) {
-                    controller.onRecordingFailedToStart(granted.sessionId, "The recording service could not start: ${exception.message}")
-                    Toast.makeText(this, R.string.session_recording_not_started, Toast.LENGTH_LONG).show()
+            controller.onConsentGrantedAsync(current.sessionId) { granted ->
+                if (disposed || isDestroyed) {
+                    if (granted != null) controller.requestStopAsync(granted.sessionId, StopReason.USER)
+                    return@onConsentGrantedAsync
                 }
+                if (granted != null) {
+                    try {
+                        RecordingService.start(this, granted, resultCode, data)
+                        // Started from Devin: the app under test comes to the front for the tester.
+                        if (granted.source == SessionSource.NOTIFICATION) openClient(granted.clientPackage)
+                    } catch (exception: Exception) {
+                        controller.runStoreWorkAsync {
+                            controller.onRecordingFailedToStart(granted.sessionId, "The recording service could not start: ${exception.message}")
+                        }
+                        Toast.makeText(this, R.string.session_recording_not_started, Toast.LENGTH_LONG).show()
+                    }
+                }
+                finish()
             }
         } else {
-            controller.onConsentDenied(current.sessionId, declined = true)
+            controller.onConsentDeniedAsync(current.sessionId, declined = true)
+            // Close our window at once while persistence completes on storeReader.
+            finish()
         }
-        record = null
-        finish()
     }
 
     /** The tester leaves before Android's prompt: the request is given back unused. */
     private fun cancel() {
         loadingSession = false
-        record?.let { controller.requestStop(it.sessionId, StopReason.USER) }
+        acquisitionGeneration++
+        val toRelease = record
         record = null
+        pendingRestoredSessionId = null
+        if (toRelease != null) {
+            controller.requestStopAsync(toRelease.sessionId, StopReason.USER)
+        }
         finish()
     }
 
@@ -283,12 +369,32 @@ abstract class SessionConsentActivity : BaseActivity() {
  */
 class SessionRequestActivity : SessionConsentActivity() {
 
+    override fun takeSessionAsync(intent: Intent?, onResolved: (SessionRecord?) -> Unit): Boolean {
+        val requestId = intent?.getStringExtra(SessionContract.KEY_REQUEST_ID)?.takeIf { it.isNotBlank() }
+        if (requestId == null) {
+            Toast.makeText(this, R.string.session_request_unavailable, Toast.LENGTH_LONG).show()
+            onResolved(null)
+            return true
+        }
+        controller.takeForConsentAsync(requestId = requestId, sessionId = null) { taken ->
+            if (taken == null) {
+                // Nothing is left to ask consent for: the request is unknown, was already used, or expired.
+                Toast.makeText(this, R.string.session_request_unavailable, Toast.LENGTH_LONG).show()
+            }
+            onResolved(taken)
+        }
+        return true
+    }
+
     override fun takeSession(intent: Intent?): SessionRecord? {
         val requestId = intent?.getStringExtra(SessionContract.KEY_REQUEST_ID)?.takeIf { it.isNotBlank() }
         val taken = if (requestId == null) null else controller.takeForConsent(requestId = requestId, sessionId = null)
         if (taken == null) {
-            // Nothing is left to ask consent for: the request is unknown, was already used, or expired.
-            Toast.makeText(this, R.string.session_request_unavailable, Toast.LENGTH_LONG).show()
+            controller.postToMain {
+                if (!isFinishing && !isDestroyed) {
+                    Toast.makeText(this, R.string.session_request_unavailable, Toast.LENGTH_LONG).show()
+                }
+            }
         }
         return taken
     }

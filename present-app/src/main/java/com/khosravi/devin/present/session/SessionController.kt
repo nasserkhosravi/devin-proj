@@ -518,6 +518,80 @@ class SessionController internal constructor(
     private fun versionCodeOf(info: PackageInfo): Long =
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) info.longVersionCode else @Suppress("DEPRECATION") info.versionCode.toLong()
 
+    /** Outcome of a consent lookup that also checked whether a new intent should keep or replace the current session. */
+    internal sealed class ConsentIntentDecision {
+        data class KeepCurrent(val current: SessionRecord) : ConsentIntentDecision()
+        data class Replace(val intent: android.content.Intent) : ConsentIntentDecision()
+    }
+
+    /**
+     * Runs [work] on [storeReader] and delivers its result on [mainHandler]. Neither storage scans
+     * nor state persistence run on the main thread, and callers are never blocked on a future.
+     */
+    internal fun runStoreWorkAsync(work: () -> Unit) {
+        storeReader.execute(work)
+    }
+
+    internal fun postToMain(action: () -> Unit) {
+        mainHandler.post(action)
+    }
+
+    internal fun takeForConsentAsync(requestId: String?, sessionId: String?, onResult: (SessionRecord?) -> Unit) {
+        storeReader.execute {
+            val taken = try {
+                takeForConsent(requestId = requestId, sessionId = sessionId)
+            } catch (exception: Exception) {
+                Log.e(TAG, "Consent acquisition failed asynchronously", exception)
+                null
+            }
+            mainHandler.post { onResult(taken) }
+        }
+    }
+
+    internal fun isPendingConsentAsync(sessionId: String, onResult: (SessionRecord?) -> Unit) {
+        storeReader.execute {
+            val current = try {
+                expireStaleSessions()
+                readEffectiveRecord(sessionId)
+            } catch (exception: Exception) {
+                Log.e(TAG, "Could not read session $sessionId asynchronously", exception)
+                null
+            }
+            mainHandler.post { onResult(current?.takeIf { it.state == SessionState.PENDING_CONSENT }) }
+        }
+    }
+
+    /** Cancels a session on [storeReader] only if it is still waiting for consent; never touches an active or finished recording. */
+    internal fun cancelPendingConsentAsync(sessionId: String, onDone: () -> Unit = {}) {
+        storeReader.execute {
+            try {
+                onConsentDenied(sessionId, declined = false)
+            } catch (exception: Exception) {
+                Log.e(TAG, "Could not release pending consent of session $sessionId", exception)
+            }
+            mainHandler.post(onDone)
+        }
+    }
+
+    internal fun evaluateNewIntentAsync(currentSessionId: String?, intent: android.content.Intent, onResult: (ConsentIntentDecision) -> Unit) {
+        storeReader.execute {
+            val current = currentSessionId?.let { id ->
+                try {
+                    readEffectiveRecord(id)
+                } catch (exception: Exception) {
+                    Log.e(TAG, "Could not read session $id for onNewIntent", exception)
+                    null
+                }
+            }
+            val decision = if (current?.state == SessionState.PENDING_CONSENT) {
+                ConsentIntentDecision.KeepCurrent(current)
+            } else {
+                ConsentIntentDecision.Replace(intent)
+            }
+            mainHandler.post { onResult(decision) }
+        }
+    }
+
     /**
      * The consent screen takes a request, or [sessionId] for a session Devin started. A request
      * can be taken once and only within its validity window, so a second launch of the consent
@@ -590,6 +664,39 @@ class SessionController internal constructor(
             val record = readEffectiveRecord(sessionId) ?: return
             if (record.state != SessionState.PENDING_CONSENT) return
             end(record, SessionState.CANCELLED, if (declined) StopReason.CONSENT_DENIED else StopReason.EXPIRED)
+        }
+    }
+
+    internal fun onConsentGrantedAsync(sessionId: String, onResult: (SessionRecord?) -> Unit) {
+        storeReader.execute {
+            val granted = try {
+                onConsentGranted(sessionId)
+            } catch (exception: Exception) {
+                Log.e(TAG, "Could not grant consent for session $sessionId asynchronously", exception)
+                null
+            }
+            mainHandler.post { onResult(granted) }
+        }
+    }
+
+    internal fun onConsentDeniedAsync(sessionId: String, declined: Boolean, onDone: () -> Unit = {}) {
+        storeReader.execute {
+            try {
+                onConsentDenied(sessionId, declined)
+            } catch (exception: Exception) {
+                Log.e(TAG, "Could not record consent denial for session $sessionId asynchronously", exception)
+            }
+            mainHandler.post(onDone)
+        }
+    }
+
+    internal fun requestStopAsync(sessionId: String, reason: StopReason, detail: String? = null) {
+        storeReader.execute {
+            try {
+                requestStop(sessionId, reason, detail)
+            } catch (exception: Exception) {
+                Log.e(TAG, "Could not stop session $sessionId asynchronously", exception)
+            }
         }
     }
 
