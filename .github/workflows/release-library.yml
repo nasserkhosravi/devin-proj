@@ -5,6 +5,7 @@
 #   write         devin-write, devin-write-no-op                                    devin-write/CHANGELOG.md
 #   write-okhttp  devin-write-okhttp, devin-write-okhttp-no-op                      devin-write-okhttp/CHANGELOG.md
 #   lib-har       lib-har                                                           lib-har/CHANGELOG.md
+#   shake         devin-shake                                                       devin-shake/CHANGELOG.md
 #
 # Run it from the Actions tab ("Run workflow") after bumping POM_VERSION_NAME in the modules'
 # gradle.properties and adding the CHANGELOG section. A `-SNAPSHOT` version is published to the
@@ -29,6 +30,7 @@ on:
           - write
           - write-okhttp
           - lib-har
+          - shake
 
 permissions:
   contents: write
@@ -51,6 +53,7 @@ jobs:
             write)        modules="devin-write devin-write-no-op";               changelog="devin-write/CHANGELOG.md" ;;
             write-okhttp) modules="devin-write-okhttp devin-write-okhttp-no-op"; changelog="devin-write-okhttp/CHANGELOG.md" ;;
             lib-har)      modules="lib-har";                                     changelog="lib-har/CHANGELOG.md" ;;
+            shake)        modules="devin-shake";                                 changelog="devin-shake/CHANGELOG.md" ;;
             *) echo "::error::Unknown library '$LIBRARY'."; exit 1 ;;
           esac
 

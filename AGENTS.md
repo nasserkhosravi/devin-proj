@@ -16,6 +16,7 @@ Each component is released on its own. Its name is used in its release branch an
 | `write` | `devin-write`, `devin-write-no-op` | `POM_VERSION_NAME` in both modules' `gradle.properties` (must match) | `devin-write/CHANGELOG.md` | `write_X.Y.Z` | `release-library.yml` → `write` |
 | `write-okhttp` | `devin-write-okhttp`, `devin-write-okhttp-no-op` | `POM_VERSION_NAME` in both modules' `gradle.properties` (must match) | `devin-write-okhttp/CHANGELOG.md` | `write-okhttp_X.Y.Z` | `release-library.yml` → `write-okhttp` |
 | `lib-har` | `lib-har` | `POM_VERSION_NAME` in `lib-har/gradle.properties` | `lib-har/CHANGELOG.md` | `lib-har_X.Y.Z` | `release-library.yml` → `lib-har` |
+| `shake` | `devin-shake` | `POM_VERSION_NAME` in `devin-shake/gradle.properties` | `devin-shake/CHANGELOG.md` | `shake_X.Y.Z` | `release-library.yml` → `shake` |
 | `skill` | `devin-skill` | `devin-skill/VERSION` | `devin-skill/CHANGELOG.md` | `skill_X.Y.Z` | `release-skill.yml` |
 
 ## Branches
@@ -56,6 +57,7 @@ Devin: Android logging framework. Write-side library apps embed to produce logs,
 | `devin-write-no-op` | Android library | No-op stub of `devin-write`, same API, empty bodies. Used in release builds for zero overhead. |
 | `devin-write-okhttp` | Android library | OkHttp interceptor, captures HTTP traffic as HAR-format logs. |
 | `devin-write-okhttp-no-op` | Android library | No-op stub of the above. |
+| `devin-shake` | Android library | Optional foreground shake detector that requests a QA recording from Presenter. Maven coordinate `io.github.nasserkhosravi.devin:shake`. |
 | `present-app` | Android app | The "Devin" viewer app — reads/displays/exports logs from all registered clients. |
 | `sample-app` | Android app | Demo/integration-test app for the write + OkHttp libraries. |
 | `lib-calendar` | Android library | Gregorian + Persian (Jalali) calendar support. |
