@@ -67,6 +67,7 @@ abstract class SessionConsentActivity : BaseActivity() {
     /** Monotonic token: only the latest acquisition/lookup may touch this activity instance. */
     private var acquisitionGeneration = 0L
     private var newIntentGeneration = 0L
+    private var pendingNewIntentGeneration: Long? = null
     private var pendingRestoredSessionId: String? = null
     private var restoredPromptSessionId: String? = null
     private var earlyConsentResult: EarlyConsentResult? = null
@@ -223,6 +224,10 @@ abstract class SessionConsentActivity : BaseActivity() {
             retained?.cancel()
             val restoredWaiting = savedInstanceState.getBoolean(STATE_WAITING_FOR_CONSENT)
             restoredPromptSessionId = if (restoredWaiting) restoredId else null
+            // Transfer a buffered early Android answer across consecutive configuration changes only
+            // when it matches the restored session and outstanding prompt.
+            earlyConsentResult = (lastCustomNonConfigurationInstance as? EarlyConsentResult)
+                ?.takeIf { restoredWaiting && it.sessionId == restoredId }
             waitingForConsent = restoredWaiting
             loadingSession = true
             controller.isPendingConsentAsync(restoredId) { current ->
@@ -234,7 +239,10 @@ abstract class SessionConsentActivity : BaseActivity() {
                 if (current == null || current.sessionId != restoredId) {
                     clearEarlyConsentResult()
                     pendingRestoredSessionId = null
-                    finish()
+                    // Let an in-flight onNewIntent evaluation decide whether to replace or finish.
+                    if (pendingNewIntentGeneration == null) {
+                        finish()
+                    }
                     return@isPendingConsentAsync
                 }
                 pendingRestoredSessionId = null
@@ -298,6 +306,16 @@ abstract class SessionConsentActivity : BaseActivity() {
             acq.detach()
             return acq
         }
+        val early = earlyConsentResult
+        if (early != null &&
+            !disposed &&
+            !isFinishing &&
+            !isDestroyed &&
+            early.sessionId == pendingRestoredSessionId &&
+            early.sessionId == restoredPromptSessionId
+        ) {
+            return early
+        }
         return super.onRetainCustomNonConfigurationInstance()
     }
 
@@ -340,6 +358,7 @@ abstract class SessionConsentActivity : BaseActivity() {
         disposed = true
         acquisitionGeneration++
         newIntentGeneration++
+        pendingNewIntentGeneration = null
         clearEarlyConsentResult()
         val acq = activeAcquisition
         activeAcquisition = null
@@ -379,6 +398,7 @@ abstract class SessionConsentActivity : BaseActivity() {
             if (isDuplicateOfCurrentIntent(intent)) return
             acquisitionGeneration++
             newIntentGeneration++
+            pendingNewIntentGeneration = null
             clearEarlyConsentResult()
             val abandoned = activeAcquisition
             activeAcquisition = null
@@ -389,11 +409,16 @@ abstract class SessionConsentActivity : BaseActivity() {
             return
         }
         val intentGeneration = ++newIntentGeneration
+        pendingNewIntentGeneration = intentGeneration
         controller.evaluateNewIntentAsync(currentSessionId, intent) { decision ->
             if (disposed || isFinishing || isDestroyed || intentGeneration != newIntentGeneration) return@evaluateNewIntentAsync
+            if (pendingNewIntentGeneration == intentGeneration) pendingNewIntentGeneration = null
             when (decision) {
                 is SessionController.ConsentIntentDecision.KeepCurrent -> {
                     // Current session is still waiting for consent: keep it and do not invalidate in-flight restoration.
+                    if (record == null && pendingRestoredSessionId == null && activeAcquisition == null) {
+                        finish()
+                    }
                 }
                 is SessionController.ConsentIntentDecision.Replace -> {
                     acquisitionGeneration++
@@ -490,6 +515,7 @@ abstract class SessionConsentActivity : BaseActivity() {
         loadingSession = false
         acquisitionGeneration++
         newIntentGeneration++
+        pendingNewIntentGeneration = null
         clearEarlyConsentResult()
         val abandoned = activeAcquisition
         activeAcquisition = null
