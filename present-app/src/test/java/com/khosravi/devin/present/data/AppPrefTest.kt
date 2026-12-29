@@ -6,7 +6,9 @@ import androidx.core.content.edit
 import androidx.test.core.app.ApplicationProvider
 import com.khosravi.devin.present.retention.RetentionPolicy
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -104,5 +106,20 @@ class AppPrefTest {
         assertNull(appPref.notifiedUpdateVersion)
         appPref.notifiedUpdateVersion = "4.6.0"
         assertEquals("4.6.0", appPref.notifiedUpdateVersion)
+    }
+
+    @Test
+    fun `the callers an earlier Devin approved by certificate are forgotten, and nothing else is`() {
+        // A device that keeps the preferences of the earlier Devin still holds its approval list.
+        val preferences = context.getSharedPreferences("AppPref", Context.MODE_PRIVATE)
+        preferences.edit {
+            putString("APPROVED_SESSION_CALLERS", "[\"com.example.client\"]")
+            putBoolean("a setting of another feature", true)
+        }
+
+        AppPref(context)
+
+        assertFalse(preferences.contains("APPROVED_SESSION_CALLERS"))
+        assertTrue(preferences.getBoolean("a setting of another feature", false))
     }
 }

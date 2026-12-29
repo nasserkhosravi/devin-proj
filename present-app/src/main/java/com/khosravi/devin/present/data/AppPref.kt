@@ -12,6 +12,12 @@ class AppPref @Inject constructor(appContext: Context) {
 
     private val pref = appContext.getSharedPreferences("AppPref", Context.MODE_PRIVATE)
 
+    init {
+        // An earlier Devin version approved callers of the session provider by signing
+        // certificate. That list is not read any more, so a device that keeps it loses it here.
+        if (pref.contains(KEY_OBSOLETE_APPROVED_SESSION_CALLERS)) pref.edit { remove(KEY_OBSOLETE_APPROVED_SESSION_CALLERS) }
+    }
+
     var theme: Int
         get() = pref.getInt(KEY_THEME, AppCompatDelegate.MODE_NIGHT_FOLLOW_SYSTEM)
         set(value) = pref.edit { putInt(KEY_THEME, value) }
@@ -118,6 +124,16 @@ class AppPref @Inject constructor(appContext: Context) {
         pref.edit { putString(clientId.plus("/$KEY_LAST_CONFIRMED_PASSWORD"), password) }
     }
 
+    /** Package id of the client a recording started from Devin itself is attributed to. */
+    var sessionTestClientId: String?
+        get() = pref.getString(KEY_SESSION_TEST_CLIENT_ID, null)
+        set(value) = pref.edit { putString(KEY_SESSION_TEST_CLIENT_ID, value) }
+
+    /** Whether Devin shows its "Record session" notification for the test client. */
+    var sessionStartNotificationEnabled: Boolean
+        get() = pref.getBoolean(KEY_SESSION_START_NOTIFICATION, false)
+        set(value) = pref.edit { putBoolean(KEY_SESSION_START_NOTIFICATION, value) }
+
     companion object {
         private const val KEY_THEME = "theme"
         private const val KEY_GROUP_REPEATED_LOGS = "group_repeated_logs"
@@ -134,5 +150,10 @@ class AppPref @Inject constructor(appContext: Context) {
         private const val KEY_RETENTION_DAYS = "RETENTION_DAYS"
         private const val KEY_RETENTION_MAX_COUNT = "RETENTION_MAX_COUNT"
         private const val KEY_LAST_VACUUM_AT = "LAST_VACUUM_AT"
+
+        /** Saved by an earlier Devin version, which approved callers by signing certificate. */
+        private const val KEY_OBSOLETE_APPROVED_SESSION_CALLERS = "APPROVED_SESSION_CALLERS"
+        private const val KEY_SESSION_TEST_CLIENT_ID = "SESSION_TEST_CLIENT_ID"
+        private const val KEY_SESSION_START_NOTIFICATION = "SESSION_START_NOTIFICATION"
     }
 }
