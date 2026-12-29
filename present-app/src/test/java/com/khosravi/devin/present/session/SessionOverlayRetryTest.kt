@@ -110,6 +110,31 @@ class SessionOverlayRetryTest {
         method.invoke(controller, record)
     }
 
+    /**
+     * Waits on the controller's own state [lock] until the failing save handler has finished recording
+     * its unsaved work and scheduling its retry in `scheduleUnsavedRetry()` (both of which run under
+     * `lock` while holding `sessionIoLock`). Unlike the store monitor or `sessionIoLock` alone, acquiring
+     * `lock` after `failureReached` is observed cannot complete before `scheduleUnsavedRetry` runs.
+     */
+    private fun awaitControllerLockAfterSaveFailure(controller: SessionController, failureReached: CountDownLatch) {
+        val lockField = SessionController::class.java.getDeclaredField("lock").apply { isAccessible = true }
+        val controllerLock = lockField.get(controller)
+        val barrierTask = FutureTask<Unit>(Callable {
+            assertTrue(
+                "Timed out waiting for failure signal before acquiring controller lock",
+                failureReached.await(5, TimeUnit.SECONDS),
+            )
+            synchronized(controllerLock) { Unit }
+        })
+        val barrierThread = Thread(barrierTask, "overlay-failure-lock-barrier")
+        try {
+            barrierThread.start()
+            barrierTask.get(6, TimeUnit.SECONDS)
+        } finally {
+            if (barrierThread.isAlive) barrierThread.join(5_000L)
+        }
+    }
+
     @Test
     fun `retry that snapshotted an overlay before delete never recreates the session after restart`() {
         val scheduler = ManualScheduledExecutor()
@@ -796,6 +821,7 @@ class SessionOverlayRetryTest {
             "Report completion must reach its terminal session.json save branch for $requestId",
             terminalSaveReached.await(8, TimeUnit.SECONDS),
         )
+        awaitControllerLockAfterSaveFailure(controller, terminalSaveReached)
         assertTrue("Report must be written to disk", customStore.reportFile(sessionId).isFile)
         assertTrue("HAR must be written to disk", customStore.harFile(sessionId).isFile)
         assertEquals(SessionState.FINALIZING, customStore.load(sessionId)?.state)
@@ -1129,6 +1155,7 @@ class SessionOverlayRetryTest {
         )
         invokeSettleReportOf(controller, sessionId)
         assertTrue("Completion must reach refused READY save", terminalSaveReached.await(8, TimeUnit.SECONDS))
+        awaitControllerLockAfterSaveFailure(controller, terminalSaveReached)
         assertEquals(SessionState.FINALIZING, customStore.load(sessionId)?.state)
 
         // Store a newer INCOMPLETE overlay carrying a distinct non-null detail and timeout reportFailure via
