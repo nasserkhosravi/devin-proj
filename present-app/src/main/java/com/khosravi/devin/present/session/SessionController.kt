@@ -215,6 +215,15 @@ class SessionController internal constructor(
     /** The `reportFailure` value current when the latest report build/export was requested, guarded by [lock]. */
     private val reportBuildRequestedForFailure = HashMap<String, String?>()
 
+    /**
+     * `reportFailure` values recorded by a failed report build that has not since been rebuilt in this
+     * process, guarded by [lock]. An older `report.json` still on disk does not cover such a failure even
+     * when its `INCOMPLETE` state matches. Cleared when a new build reports completion, or on
+     * [completeSession] success, [end], or [delete]. Startup recovery on a fresh controller reconciles
+     * persisted failures from durable artifacts instead.
+     */
+    private val unbuiltReportFailures = HashMap<String, String>()
+
     /** Terminal INCOMPLETE or CANCELLED records that could not be persisted yet due to storage errors. */
     private val unsavedTerminalOverlays = HashMap<String, SessionRecord>()
 
@@ -1083,6 +1092,7 @@ class SessionController internal constructor(
     // --- Report completion and reconciliation (no [lock] held across disk I/O) ---
 
     private fun onReportBuilt(sessionId: String) {
+        synchronized(lock) { unbuiltReportFailures.remove(sessionId) }
         completeSession(sessionId)
         notifyChanged()
     }
@@ -1112,11 +1122,29 @@ class SessionController internal constructor(
             return endedRecordFor(record)
         }
         val buildCoversFailure = synchronized(lock) { reportBuildRequestedForFailure[record.sessionId] == record.reportFailure }
+        val unbuiltFailure = synchronized(lock) { unbuiltReportFailures[record.sessionId] == record.reportFailure }
         return when {
             buildCoversFailure || inCompletionRetry -> endedRecordFor(record)
-            reportBuilder.hasValidArtifacts(record, expectedState = SessionState.INCOMPLETE, knownVideoOutcome = knownVideoOutcome) ->
+            !unbuiltFailure &&
+                reportBuilder.hasValidArtifacts(record, expectedState = SessionState.INCOMPLETE, knownVideoOutcome = knownVideoOutcome) &&
+                existingReportCoversRecord(record) ->
                 record.copy(reportFailure = null)
             else -> null
+        }
+    }
+
+    /** Whether `report.json` on disk describes [record]'s own ending (`detail` and `stopReason`), not an older failure. */
+    private fun existingReportCoversRecord(record: SessionRecord): Boolean {
+        val file = store.reportFile(record.sessionId)
+        if (!file.isFile) return false
+        return try {
+            val sessionJson = org.json.JSONObject(file.readText()).optJSONObject("session") ?: return false
+            if (sessionJson.optString("state") != SessionState.INCOMPLETE.name) return false
+            val reported = SessionRecord.fromJson(sessionJson) ?: return false
+            reported.detail == record.detail && reported.stopReason == record.stopReason &&
+                sessionJson.optString("report_failure").isEmpty()
+        } catch (exception: Exception) {
+            false
         }
     }
 
@@ -1173,6 +1201,7 @@ class SessionController internal constructor(
                 unsavedTerminalOverlays.remove(sessionId)
                 videoCheckRetries.remove(sessionId)
                 reportBuildRequestedForFailure.remove(sessionId)
+                unbuiltReportFailures.remove(sessionId)
                 finalizingSinceElapsedMs.remove(sessionId)
                 newlyCompleted = notifiedReportSessions.add(sessionId)
             }
@@ -1360,11 +1389,14 @@ class SessionController internal constructor(
         synchronized(sessionIoLock(sessionId)) {
             val record = store.load(sessionId)?.let(::withUnsavedStop) ?: return
             if (!record.waitsOnlyForReport || !record.isVideoClosed || isDeleted(sessionId)) return
+            val failureMessage = "The report could not be built: $error"
             synchronized(lock) {
                 unsavedCompletions.remove(sessionId)
                 finalizingSinceElapsedMs.remove(sessionId)
+                reportBuildRequestedForFailure.remove(sessionId)
+                unbuiltReportFailures[sessionId] = failureMessage
             }
-            val failed = record.copy(state = SessionState.INCOMPLETE, reportFailure = "The report could not be built: $error")
+            val failed = record.copy(state = SessionState.INCOMPLETE, reportFailure = failureMessage)
             saveOrOverlay(failed)
             failedSaved = true
         }
@@ -1552,6 +1584,7 @@ class SessionController internal constructor(
             unsavedCompletions.remove(record.sessionId)
             finalizingSinceElapsedMs.remove(record.sessionId)
             reportBuildRequestedForFailure.remove(record.sessionId)
+            unbuiltReportFailures.remove(record.sessionId)
         }
         saveOrOverlay(ended)
         notifyChanged()
@@ -1627,6 +1660,7 @@ class SessionController internal constructor(
                 unsavedTerminalOverlays.remove(sessionId)
                 videoCheckRetries.remove(sessionId)
                 reportBuildRequestedForFailure.remove(sessionId)
+                unbuiltReportFailures.remove(sessionId)
                 finalizingSinceElapsedMs.remove(sessionId)
                 notifiedReportSessions.remove(sessionId)
             }

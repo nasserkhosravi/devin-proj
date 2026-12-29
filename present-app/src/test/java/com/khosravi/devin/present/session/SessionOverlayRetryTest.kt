@@ -1092,6 +1092,95 @@ class SessionOverlayRetryTest {
     }
 
     @Test
+    fun `newer pending INCOMPLETE overlay retry before stale INCOMPLETE completion keeps newer failure and detail`() {
+        val originalDetail = "original-finalizing-detail"
+        val newerError = "second-attempt-report-failure"
+        val scheduler = ManualScheduledExecutor()
+        val (controller, fixture) = buildCompletionFixture(
+            scheduler,
+            "p3-incomplete-retry-first",
+            targetDetail = originalDetail,
+            newerError = newerError,
+            withUnrelatedOverlay = true,
+        )
+        val sessionId = fixture.sessionId
+        val unrelatedId = fixture.unrelatedSessionId!!
+        val unrelatedOverlay = fixture.unrelatedOverlay!!
+
+        // 1. The older report.json built before onReportFailed is genuinely INCOMPLETE and valid,
+        // and carries the older detail (without the newer reportFailure).
+        val olderReportSession = JSONObject(fixture.customStore.reportFile(sessionId).readText()).getJSONObject("session")
+        assertEquals(SessionState.INCOMPLETE.name, olderReportSession.getString("state"))
+        assertEquals(originalDetail, olderReportSession.optString("detail").takeIf { it.isNotEmpty() })
+        assertEquals("", olderReportSession.optString("report_failure"))
+
+        // Let the newer overlay retry persist its INCOMPLETE record first, while the older completion
+        // stays queued (unsavedCompletions is already retired by onReportFailed).
+        fixture.refuseOverlaySave.set(false)
+        fixture.refuseTerminalSave.set(false)
+        fixture.allowUnrelatedOverlayWrites?.invoke()
+        scheduler.runAllPendingNow()
+        shadowOf(Looper.getMainLooper()).idle()
+        val persistedNewer = SessionFixture.await(5_000L) {
+            scheduler.runAllPendingNow()
+            fixture.customStore.load(sessionId)?.takeIf {
+                it.state == SessionState.INCOMPLETE && it.reportFailure == "The report could not be built: $newerError" &&
+                    it.detail == originalDetail && scheduler.pendingScheduledCount == 0
+            }
+        } ?: throw AssertionError("Newer INCOMPLETE overlay was not persisted before completion; disk=${fixture.customStore.load(sessionId)}")
+        assertEquals("The report could not be built: $newerError", fixture.newerOverlay.reportFailure)
+        assertEquals(fixture.newerOverlay, controller.session(sessionId))
+        assertEquals(persistedNewer, controller.session(sessionId))
+        assertTrue("Scheduler must be idle before stale completion", scheduler.pendingScheduledCount == 0)
+
+        // 2. Deliver the stale completion now — after retry persisted INCOMPLETE and before any fresh
+        // rebuild, export, or startup recovery — and drain main callbacks.
+        runWorkerBlocking("p3-stale-incomplete-completion") {
+            invokeCompleteSession(controller, sessionId)
+        }.get(5, TimeUnit.SECONDS)
+        shadowOf(Looper.getMainLooper()).idle()
+
+        val afterCompletionDisk = fixture.customStore.load(sessionId)
+        assertEquals("Newer reportFailure must survive stale completion on disk", persistedNewer.reportFailure, afterCompletionDisk?.reportFailure)
+        assertEquals("Newer detail must survive stale completion on disk", originalDetail, afterCompletionDisk?.detail)
+        assertEquals("Newer state must survive stale completion on disk", SessionState.INCOMPLETE, afterCompletionDisk?.state)
+        assertEquals("Newer failure and detail must survive in memory", persistedNewer, controller.session(sessionId))
+        assertTrue(
+            "Stale INCOMPLETE completion must not post a notification: ${fixture.notifiedRecords}",
+            fixture.notifiedRecords.none { it.sessionId == sessionId },
+        )
+        assertEquals("Unrelated overlay must stay unchanged in memory", unrelatedOverlay, controller.session(unrelatedId))
+        assertEquals(SessionState.CANCELLED, fixture.customStore.load(unrelatedId)?.state)
+        assertEquals("unrelated-cancel-detail", fixture.customStore.load(unrelatedId)?.detail)
+
+        // A fresh controller must initially read the persisted newer failure (no rebuild or recovery yet).
+        val freshRestart = newController(
+            store = fixture.customStore,
+            scheduler = ManualScheduledExecutor(),
+            notifications = object : SessionNotifications(app) {
+                override fun areNotificationsEnabled(): Boolean = true
+                override fun showReport(record: SessionRecord, summary: SessionReportSummary) {
+                    throw AssertionError("Fresh controller before recovery must not notify")
+                }
+            },
+            reportLogSource = FakeLogSource(),
+            videoOutcomeValidator = { _, _, _ -> VideoValidationResult.Valid },
+        )
+        assertEquals("Fresh controller must initially read the persisted newer failure", persistedNewer, freshRestart.session(sessionId))
+
+        // 3. Only after checking the invariants above run the shared post-recovery checks.
+        assertOverlaySurvivedCompletionAndRetry(
+            controller,
+            fixture,
+            scheduler,
+            otherOverlayCheck = {
+                assertEquals(SessionState.CANCELLED, fixture.customStore.load(unrelatedId)?.state)
+                assertEquals("unrelated-cancel-detail", fixture.customStore.load(unrelatedId)?.detail)
+            },
+        )
+    }
+
+    @Test
     fun `valid completion before newer pending detail overlay retry keeps distinct detail on disk`() {
         val scheduler = ManualScheduledExecutor()
         val terminalSaveReached = CountDownLatch(1)
