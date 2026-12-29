@@ -1254,7 +1254,7 @@ class SessionController internal constructor(
         val validOrAligned = reportBuilder.hasValidArtifacts(snapshot, expectedState = targetState, knownVideoOutcome = outcome) ||
             reportBuilder.alignReportWith(snapshot)
         val reportCoversRecord = validOrAligned && (
-            snapshot.state != SessionState.INCOMPLETE ||
+            targetState != SessionState.INCOMPLETE ||
                 snapshot.reportFailure == null ||
                 existingReportCoversRecord(snapshot)
             )

@@ -1495,6 +1495,203 @@ class SessionOverlayRetryTest {
         )
     }
 
+    private data class CapturedNotification(
+        val record: SessionRecord,
+        val diskRecord: SessionRecord?,
+        val reportSession: JSONObject?,
+    )
+
+    private fun assertInterruptedRecoveryAfterFinalizingWrite(
+        label: String,
+        requestId: String,
+        olderDetail: String,
+        olderStopReason: StopReason,
+        persistedDetail: String,
+        persistedStopReason: StopReason,
+        expectedBuilds: Int,
+    ) {
+        val (sessionId, persisted, recoveryStore) = prepareClosedIncompleteWithOlderReport(
+            requestId = requestId,
+            olderDetail = olderDetail,
+            olderStopReason = olderStopReason,
+            persistedDetail = persistedDetail,
+            persistedStopReason = persistedStopReason,
+        )
+        // Seed the exact durable snapshot written by the first recovery pass before report rebuild completes.
+        val finalizing = persisted.copy(state = SessionState.FINALIZING)
+        recoveryStore.save(finalizing)
+        assertEquals("$label: precondition FINALIZING record on disk", finalizing, recoveryStore.load(sessionId))
+        assertEquals("$label: precondition expected terminal state is INCOMPLETE", SessionState.INCOMPLETE, finalizing.asEnded().state)
+        assertNotNull("$label: precondition reportFailure retained", finalizing.reportFailure)
+
+        val preconditionBuilder = SessionReportBuilder(
+            context = app,
+            store = recoveryStore,
+            onBuilt = {},
+            onFailed = { _, _ -> },
+            logSource = FakeLogSource(),
+            videoOutcomeValidator = { _, _, _ -> VideoValidationResult.Valid },
+        )
+        assertTrue(
+            "$label: precondition older INCOMPLETE artifacts must still pass structural validation",
+            preconditionBuilder.hasValidArtifacts(
+                finalizing,
+                expectedState = SessionState.INCOMPLETE,
+                knownVideoOutcome = VideoValidationResult.Valid,
+            ),
+        )
+        val initialReportSession = JSONObject(recoveryStore.reportFile(sessionId).readText()).getJSONObject("session")
+        val metadataMatches = initialReportSession.optString("detail") == finalizing.detail &&
+            initialReportSession.optString("stop_reason") == finalizing.stopReason?.name
+        assertEquals(
+            "$label: precondition report metadata match state unexpected; report=$initialReportSession record=$finalizing",
+            expectedBuilds == 0,
+            metadataMatches,
+        )
+
+        val restartScheduler = ManualScheduledExecutor()
+        val notifications = java.util.Collections.synchronizedList(ArrayList<CapturedNotification>())
+        val buildCount = AtomicInteger(0)
+        val workerError = AtomicReference<Throwable?>(null)
+        val delegateLogSource = FakeLogSource()
+        val countingLogSource = object : SessionLogSource by delegateLogSource {
+            override fun readEvents(clientPackage: String, fromUtcMs: Long, toUtcMs: Long): RowRead = try {
+                buildCount.incrementAndGet()
+                delegateLogSource.readEvents(clientPackage, fromUtcMs, toUtcMs)
+            } catch (t: Throwable) {
+                workerError.compareAndSet(null, t)
+                throw t
+            }
+        }
+        val restarted = newController(
+            store = recoveryStore,
+            scheduler = restartScheduler,
+            notifications = object : SessionNotifications(app) {
+                override fun areNotificationsEnabled(): Boolean = true
+                override fun showReport(record: SessionRecord, summary: SessionReportSummary) {
+                    try {
+                        val onDisk = recoveryStore.load(sessionId)
+                        val reportSession = recoveryStore.reportFile(sessionId)
+                            .takeIf { it.isFile }
+                            ?.readText()
+                            ?.let { JSONObject(it).optJSONObject("session") }
+                        notifications.add(CapturedNotification(record, onDisk, reportSession))
+                    } catch (t: Throwable) {
+                        workerError.compareAndSet(null, t)
+                    }
+                }
+            },
+            reportLogSource = countingLogSource,
+            videoOutcomeValidator = { _, _, _ -> VideoValidationResult.Valid },
+        )
+        assertEquals("$label: fresh controller must initially see persisted FINALIZING record", finalizing, restarted.session(sessionId))
+        assertEquals("$label: no notification before recovery", 0, notifications.size)
+
+        val storeReaderField = SessionController::class.java.getDeclaredField("storeReader").apply { isAccessible = true }
+        val storeReader = storeReaderField.get(restarted) as java.util.concurrent.ExecutorService
+        val reportBuilderField = SessionController::class.java.getDeclaredField("reportBuilder").apply { isAccessible = true }
+        val reportBuilder = reportBuilderField.get(restarted) as SessionReportBuilder
+        val builderExecField = SessionReportBuilder::class.java.getDeclaredField("executor").apply { isAccessible = true }
+        val builderExec = builderExecField.get(reportBuilder) as java.util.concurrent.ScheduledExecutorService
+
+        restarted.recoverInterruptedSessions()
+        storeReader.submit { }.get(5, TimeUnit.SECONDS)
+        restartScheduler.runAllPendingNow()
+        shadowOf(Looper.getMainLooper()).idle()
+
+        val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(4)
+        var lastSeen: SessionRecord? = null
+        while (System.nanoTime() < deadline) {
+            builderExec.submit { }.get(2, TimeUnit.SECONDS)
+            restartScheduler.runAllPendingNow()
+            shadowOf(Looper.getMainLooper()).idle()
+            lastSeen = recoveryStore.load(sessionId)
+            if (lastSeen?.let { it.reportFailure == null && it.state == SessionState.INCOMPLETE } == true) break
+            Thread.sleep(20L)
+        }
+        storeReader.submit { }.get(5, TimeUnit.SECONDS)
+        builderExec.submit { }.get(2, TimeUnit.SECONDS)
+        restartScheduler.runAllPendingNow()
+        shadowOf(Looper.getMainLooper()).idle()
+
+        workerError.get()?.let { throw AssertionError("$label: background worker failed", it) }
+
+        val expectedEnded = finalizing.asEnded()
+        val reportSessionAfter = JSONObject(recoveryStore.reportFile(sessionId).readText()).getJSONObject("session")
+        assertEquals(
+            "$label: durable record mismatch; disk=$lastSeen effective=${restarted.session(sessionId)} reportDetail=${reportSessionAfter.optString("detail")} reportStopReason=${reportSessionAfter.optString("stop_reason")} builds=${buildCount.get()}",
+            expectedEnded,
+            lastSeen,
+        )
+        assertEquals("$label: effective record must match durable record", expectedEnded, restarted.session(sessionId))
+        assertEquals("$label: report session_id mismatch", sessionId, reportSessionAfter.getString("session_id"))
+        assertEquals("$label: report state mismatch", SessionState.INCOMPLETE.name, reportSessionAfter.getString("state"))
+        assertEquals(
+            "$label: report.json must contain newer detail; builds=${buildCount.get()}",
+            expectedEnded.detail,
+            reportSessionAfter.optString("detail").takeIf { it.isNotEmpty() },
+        )
+        assertEquals(
+            "$label: report.json must contain newer stopReason; builds=${buildCount.get()}",
+            expectedEnded.stopReason?.name,
+            reportSessionAfter.optString("stop_reason").takeIf { it.isNotEmpty() },
+        )
+        assertEquals("$label: report.json must have empty report_failure", "", reportSessionAfter.optString("report_failure"))
+        assertEquals("$label: build count mismatch", expectedBuilds, buildCount.get())
+        assertEquals("$label: exactly one notification expected", 1, notifications.size)
+        val notified = notifications.single()
+        assertEquals("$label: notified record mismatch", expectedEnded, notified.record)
+        assertNotNull("$label: durable record at notification time must be non-null", notified.diskRecord)
+        assertEquals("$label: durable record at notification time must match expected ending", expectedEnded, notified.diskRecord)
+        val reportAtNotify = notified.reportSession
+        assertNotNull("$label: report.json session at notification time must be non-null", reportAtNotify)
+        assertEquals("$label: report.json session_id at notification time mismatch", sessionId, reportAtNotify!!.getString("session_id"))
+        assertEquals("$label: report.json state at notification time mismatch", SessionState.INCOMPLETE.name, reportAtNotify.getString("state"))
+        assertEquals(
+            "$label: report.json detail at notification time must match expected ending",
+            expectedEnded.detail,
+            reportAtNotify.optString("detail").takeIf { it.isNotEmpty() },
+        )
+        assertEquals(
+            "$label: report.json stop_reason at notification time must match expected ending",
+            expectedEnded.stopReason?.name,
+            reportAtNotify.optString("stop_reason").takeIf { it.isNotEmpty() },
+        )
+        assertEquals("$label: report.json report_failure at notification time must be empty", "", reportAtNotify.optString("report_failure"))
+        assertEquals("$label: no pending scheduled tasks after reconciliation", 0, restartScheduler.pendingScheduledCount)
+    }
+
+    @Test
+    fun `interrupted recovery after FINALIZING write validates INCOMPLETE report metadata`() {
+        assertInterruptedRecoveryAfterFinalizingWrite(
+            label = "interrupted-mismatch-detail",
+            requestId = "interrupted-mismatch-detail",
+            olderDetail = "older-ending-detail",
+            olderStopReason = StopReason.USER,
+            persistedDetail = "newer-ending-detail",
+            persistedStopReason = StopReason.USER,
+            expectedBuilds = 1,
+        )
+        assertInterruptedRecoveryAfterFinalizingWrite(
+            label = "interrupted-mismatch-stop-reason",
+            requestId = "interrupted-mismatch-stop-reason",
+            olderDetail = "shared-ending-detail",
+            olderStopReason = StopReason.USER,
+            persistedDetail = "shared-ending-detail",
+            persistedStopReason = StopReason.ERROR,
+            expectedBuilds = 1,
+        )
+        assertInterruptedRecoveryAfterFinalizingWrite(
+            label = "interrupted-matching-control",
+            requestId = "interrupted-matching-control",
+            olderDetail = "shared-ending-detail",
+            olderStopReason = StopReason.USER,
+            persistedDetail = "shared-ending-detail",
+            persistedStopReason = StopReason.USER,
+            expectedBuilds = 0,
+        )
+    }
+
     private fun awaitBlockedOnDeleteLock(thread: Thread) {
         val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
         while (System.nanoTime() < deadline) {
