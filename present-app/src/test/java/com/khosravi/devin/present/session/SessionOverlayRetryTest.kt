@@ -111,22 +111,27 @@ class SessionOverlayRetryTest {
     }
 
     /**
-     * Waits on the controller's own state [lock] until the failing save handler has finished recording
-     * its unsaved work and scheduling its retry in `scheduleUnsavedRetry()` (both of which run under
-     * `lock` while holding `sessionIoLock`). Unlike the store monitor or `sessionIoLock` alone, acquiring
-     * `lock` after `failureReached` is observed cannot complete before `scheduleUnsavedRetry` runs.
+     * Waits until the failing `completeSession` call has exited [sessionIoLockOf] for [sessionId].
+     * `completeSession` holds `sessionIoLock(sessionId)` across the failing `store.save`, adding to
+     * `unsavedCompletions`, arming the stale check, and calling `scheduleUnsavedRetry()` (which
+     * enqueues the retry on `fileExecutor` outside `lock`). Once [failureReached] signals inside
+     * the failing `store.save`, acquiring and releasing the exact `sessionIoLock(sessionId)` on a
+     * separate worker cannot finish until `scheduleUnsavedRetry()` has returned.
      */
-    private fun awaitControllerLockAfterSaveFailure(controller: SessionController, failureReached: CountDownLatch) {
-        val lockField = SessionController::class.java.getDeclaredField("lock").apply { isAccessible = true }
-        val controllerLock = lockField.get(controller)
+    private fun awaitSessionIoLockAfterSaveFailure(
+        controller: SessionController,
+        sessionId: String,
+        failureReached: CountDownLatch,
+    ) {
+        val ioLock = sessionIoLockOf(controller, sessionId)
         val barrierTask = FutureTask<Unit>(Callable {
             assertTrue(
-                "Timed out waiting for failure signal before acquiring controller lock",
+                "Timed out waiting for failure signal before acquiring sessionIoLock for $sessionId",
                 failureReached.await(5, TimeUnit.SECONDS),
             )
-            synchronized(controllerLock) { Unit }
+            synchronized(ioLock) { Unit }
         })
-        val barrierThread = Thread(barrierTask, "overlay-failure-lock-barrier")
+        val barrierThread = Thread(barrierTask, "completion-failure-io-lock-barrier")
         try {
             barrierThread.start()
             barrierTask.get(6, TimeUnit.SECONDS)
@@ -821,7 +826,7 @@ class SessionOverlayRetryTest {
             "Report completion must reach its terminal session.json save branch for $requestId",
             terminalSaveReached.await(8, TimeUnit.SECONDS),
         )
-        awaitControllerLockAfterSaveFailure(controller, terminalSaveReached)
+        awaitSessionIoLockAfterSaveFailure(controller, sessionId, terminalSaveReached)
         assertTrue("Report must be written to disk", customStore.reportFile(sessionId).isFile)
         assertTrue("HAR must be written to disk", customStore.harFile(sessionId).isFile)
         assertEquals(SessionState.FINALIZING, customStore.load(sessionId)?.state)
@@ -1244,7 +1249,7 @@ class SessionOverlayRetryTest {
         )
         invokeSettleReportOf(controller, sessionId)
         assertTrue("Completion must reach refused READY save", terminalSaveReached.await(8, TimeUnit.SECONDS))
-        awaitControllerLockAfterSaveFailure(controller, terminalSaveReached)
+        awaitSessionIoLockAfterSaveFailure(controller, sessionId, terminalSaveReached)
         assertEquals(SessionState.FINALIZING, customStore.load(sessionId)?.state)
 
         // Store a newer INCOMPLETE overlay carrying a distinct non-null detail and timeout reportFailure via
