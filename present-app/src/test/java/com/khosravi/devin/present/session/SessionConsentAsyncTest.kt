@@ -1321,7 +1321,8 @@ class SessionConsentAsyncTest {
                     // Android result path without Back: B's late denial is consumed cleanly and must not cancel C.
                     deliverPromptResultThroughAndroidRegistry(screenB, Activity.RESULT_CANCELED, null)
                     assertFalse("Late B denial alone must not finish screen while C's decision is pending ($suffix)", screenB.get().isFinishing)
-                    assertTrue("B's late denial must never start RecordingService (got ${drainStartedServices().map { it.toUri(0) }})", drainStartedServices().isEmpty())
+                    val servicesAfterBDenial = drainStartedServices()
+                    assertTrue("B's late denial must never start RecordingService (got ${servicesAfterBDenial.map { it.toUri(0) }})", servicesAfterBDenial.isEmpty())
                     // Genuine Back dismissal afterwards must still fall through to framework finish (not cancel()).
                     screenB.get().onBackPressedDispatcher.onBackPressed()
                     assertTrue("Back after B's late result dismisses window without cancel() ($suffix)", screenB.get().isFinishing)
@@ -1350,11 +1351,22 @@ class SessionConsentAsyncTest {
                     shadowOf(screenC.get()).peekNextStartedActivityForResult() != null
                 })
                 assertEquals("Exactly one prompt on C's live screen ($suffix)", 1, countCapturePromptsStarted(screenC.get()))
-                assertTrue("No RecordingService before C grants ($suffix)", drainStartedServices().isEmpty())
+                val servicesBeforeCGrant = drainStartedServices()
+                assertTrue("No RecordingService before C grants ($suffix) (got ${servicesBeforeCGrant.map { it.toUri(0) }})", servicesBeforeCGrant.isEmpty())
                 deliverPromptResultThroughAndroidRegistry(screenC, Activity.RESULT_OK, Intent().putExtra("grant", true))
-                assertTrue("C still records normally after its prompt grant ($suffix)", awaitMain {
-                    backingStore.load(sessionC)?.state == SessionState.RECORDING
+                assertTrue("C still records normally and starts its service after its prompt grant ($suffix)", awaitMain {
+                    if (backingStore.load(sessionC)?.state != SessionState.RECORDING) {
+                        false
+                    } else {
+                        idleMain()
+                        shadowOf(app).peekNextStartedService() != null
+                    }
                 })
+                flushStoreReader()
+                val servicesForC = drainStartedServices()
+                assertEquals("Exactly one RecordingService must start for C ($suffix)", 1, servicesForC.size)
+                assertEquals(RecordingService::class.java.name, servicesForC.single().component?.className)
+                assertEquals(sessionC, servicesForC.single().getStringExtra(EXTRA_SESSION_ID))
                 controller.requestStop(sessionC, StopReason.USER)
                 flushStoreReader()
                 screenC.pause().stop().destroy()
