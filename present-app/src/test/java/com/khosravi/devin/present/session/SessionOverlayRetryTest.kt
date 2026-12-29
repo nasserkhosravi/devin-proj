@@ -1305,6 +1305,196 @@ class SessionOverlayRetryTest {
         assertEquals(detailOverlay, restarted.session(sessionId))
     }
 
+    // --- Task 2: Startup recovery with mismatched INCOMPLETE report metadata ---
+
+    private fun prepareClosedIncompleteWithOlderReport(
+        requestId: String,
+        olderDetail: String,
+        olderStopReason: StopReason,
+        persistedDetail: String,
+        persistedStopReason: StopReason,
+        persistedReportFailure: String = "The report could not be built: newer-failure",
+    ): Triple<String, SessionRecord, SessionStore> {
+        val buildScheduler = ManualScheduledExecutor()
+        val builderController = newController(
+            store = store,
+            scheduler = buildScheduler,
+            reportLogSource = FakeLogSource(),
+            videoOutcomeValidator = { _, _, _ -> VideoValidationResult.Valid },
+        )
+        val sessionId = startPendingConsent(builderController, requestId)
+        builderController.takeForConsent(requestId = null, sessionId = sessionId)
+        builderController.onConsentGranted(sessionId)
+        val bytes = ByteArray(128) { (it + 7).toByte() }
+        builderController.videoFile(sessionId).writeBytes(bytes)
+        val now = System.currentTimeMillis()
+        val olderEnded = store.load(sessionId)!!.copy(
+            state = SessionState.INCOMPLETE,
+            stopReason = olderStopReason,
+            detail = olderDetail,
+            requestedAtUtcMs = now - 40_000L,
+            recordingStartedAtUtcMs = now - 35_000L,
+            firstFrameUtcMs = now - 30_000L,
+            firstFramePtsUs = 1_000_000L,
+            lastFrameUtcMs = now - 21_000L,
+            lastFramePtsUs = 10_000_000L,
+            stopRequestedAtUtcMs = now - 21_000L,
+            captureStoppedAtUtcMs = now - 20_000L,
+            frameCount = 12,
+            videoSizeBytes = bytes.size.toLong(),
+            videoClosed = true,
+            reportFailure = null,
+        )
+        store.save(olderEnded)
+        val reportBuilder = SessionReportBuilder(
+            context = app,
+            store = store,
+            onBuilt = {},
+            onFailed = { _, _ -> },
+            logSource = FakeLogSource(),
+            videoOutcomeValidator = { _, _, _ -> VideoValidationResult.Valid },
+        )
+        reportBuilder.build(olderEnded)
+        assertTrue(
+            "Precondition: older INCOMPLETE artifacts must be valid",
+            reportBuilder.hasValidArtifacts(olderEnded, expectedState = SessionState.INCOMPLETE, knownVideoOutcome = VideoValidationResult.Valid),
+        )
+        val olderReportJson = JSONObject(store.reportFile(sessionId).readText()).getJSONObject("session")
+        assertEquals(SessionState.INCOMPLETE.name, olderReportJson.getString("state"))
+        assertEquals(olderDetail, olderReportJson.optString("detail"))
+        assertEquals(olderStopReason.name, olderReportJson.optString("stop_reason"))
+        assertEquals("", olderReportJson.optString("report_failure"))
+
+        val persisted = olderEnded.copy(
+            detail = persistedDetail,
+            stopReason = persistedStopReason,
+            reportFailure = persistedReportFailure,
+        )
+        store.save(persisted)
+        assertEquals("Precondition: newer record must be persisted on disk", persisted, store.load(sessionId))
+        return Triple(sessionId, persisted, store)
+    }
+
+    private fun runStartupRecoveryAndAssertReconciled(
+        label: String,
+        sessionId: String,
+        persisted: SessionRecord,
+        recoveryStore: SessionStore,
+        expectedBuilds: Int = 1,
+    ) {
+        val restartScheduler = ManualScheduledExecutor()
+        val notifications = java.util.Collections.synchronizedList(ArrayList<SessionRecord>())
+        val buildCount = AtomicInteger(0)
+        val delegateLogSource = FakeLogSource()
+        val countingLogSource = object : SessionLogSource by delegateLogSource {
+            override fun readEvents(clientPackage: String, fromUtcMs: Long, toUtcMs: Long): RowRead {
+                buildCount.incrementAndGet()
+                return delegateLogSource.readEvents(clientPackage, fromUtcMs, toUtcMs)
+            }
+        }
+        val restarted = newController(
+            store = recoveryStore,
+            scheduler = restartScheduler,
+            notifications = object : SessionNotifications(app) {
+                override fun areNotificationsEnabled(): Boolean = true
+                override fun showReport(record: SessionRecord, summary: SessionReportSummary) {
+                    val onDisk = recoveryStore.load(sessionId)
+                    assertNull(
+                        "$label: notification must not fire before reportFailure is cleared on disk; disk=$onDisk",
+                        onDisk?.reportFailure,
+                    )
+                    notifications.add(record)
+                }
+            },
+            reportLogSource = countingLogSource,
+            videoOutcomeValidator = { _, _, _ -> VideoValidationResult.Valid },
+        )
+        assertEquals("$label: fresh controller must initially see persisted failure", persisted, restarted.session(sessionId))
+        assertEquals("$label: no notification before recovery", 0, notifications.size)
+
+        val storeReaderField = SessionController::class.java.getDeclaredField("storeReader").apply { isAccessible = true }
+        val storeReader = storeReaderField.get(restarted) as java.util.concurrent.ExecutorService
+        restarted.recoverInterruptedSessions()
+        storeReader.submit { }.get(5, TimeUnit.SECONDS)
+        restartScheduler.runAllPendingNow()
+        shadowOf(Looper.getMainLooper()).idle()
+
+        val reportBuilderField = SessionController::class.java.getDeclaredField("reportBuilder").apply { isAccessible = true }
+        val reportBuilder = reportBuilderField.get(restarted) as SessionReportBuilder
+        val builderExecField = SessionReportBuilder::class.java.getDeclaredField("executor").apply { isAccessible = true }
+        val builderExec = builderExecField.get(reportBuilder) as java.util.concurrent.ScheduledExecutorService
+
+        val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(4)
+        var lastSeen: SessionRecord? = null
+        while (System.nanoTime() < deadline) {
+            builderExec.submit { }.get(2, TimeUnit.SECONDS)
+            restartScheduler.runAllPendingNow()
+            shadowOf(Looper.getMainLooper()).idle()
+            lastSeen = recoveryStore.load(sessionId)
+            if (lastSeen?.let { it.reportFailure == null && it.state == SessionState.INCOMPLETE } == true) break
+            Thread.sleep(20L)
+        }
+        val expectedEnded = persisted.asEnded()
+        val reportSessionAfter = JSONObject(recoveryStore.reportFile(sessionId).readText()).getJSONObject("session")
+        assertEquals(
+            "$label: startup recovery must reconcile reportFailure; disk=$lastSeen effective=${restarted.session(sessionId)} reportDetail=${reportSessionAfter.optString("detail")} reportStopReason=${reportSessionAfter.optString("stop_reason")} builds=${buildCount.get()}",
+            expectedEnded,
+            lastSeen,
+        )
+        assertEquals("$label: effective state must match reconciled disk record", expectedEnded, restarted.session(sessionId))
+        assertEquals(sessionId, reportSessionAfter.getString("session_id"))
+        assertEquals(SessionState.INCOMPLETE.name, reportSessionAfter.getString("state"))
+        assertEquals("$label: report.json must preserve newer detail", expectedEnded.detail, reportSessionAfter.optString("detail").takeIf { it.isNotEmpty() })
+        assertEquals("$label: report.json must preserve newer stopReason", expectedEnded.stopReason?.name, reportSessionAfter.optString("stop_reason").takeIf { it.isNotEmpty() })
+        assertEquals("$label: report.json must have empty report_failure", "", reportSessionAfter.optString("report_failure"))
+        assertEquals("$label: exactly one notification expected", 1, notifications.size)
+        assertEquals(expectedEnded, notifications.single())
+        assertEquals("$label: no pending scheduled tasks after reconciliation", 0, restartScheduler.pendingScheduledCount)
+        assertEquals("$label: mismatched report build count mismatch", expectedBuilds, buildCount.get())
+    }
+
+    @Test
+    fun `startup recovery rebuilds older INCOMPLETE report with mismatched detail`() {
+        val (sessionId, persisted, recoveryStore) = prepareClosedIncompleteWithOlderReport(
+            requestId = "task2-mismatch-detail",
+            olderDetail = "older-ending-detail",
+            olderStopReason = StopReason.USER,
+            persistedDetail = "newer-ending-detail",
+            persistedStopReason = StopReason.USER,
+        )
+        runStartupRecoveryAndAssertReconciled("mismatch-detail", sessionId, persisted, recoveryStore)
+    }
+
+    @Test
+    fun `startup recovery rebuilds older INCOMPLETE report with mismatched stopReason`() {
+        val (sessionId, persisted, recoveryStore) = prepareClosedIncompleteWithOlderReport(
+            requestId = "task2-mismatch-stop-reason",
+            olderDetail = "shared-ending-detail",
+            olderStopReason = StopReason.USER,
+            persistedDetail = "shared-ending-detail",
+            persistedStopReason = StopReason.ERROR,
+        )
+        runStartupRecoveryAndAssertReconciled("mismatch-stop-reason", sessionId, persisted, recoveryStore)
+    }
+
+    @Test
+    fun `startup recovery keeps matching INCOMPLETE report without rebuilding`() {
+        val (sessionId, persisted, recoveryStore) = prepareClosedIncompleteWithOlderReport(
+            requestId = "task2-matching-control",
+            olderDetail = "shared-ending-detail",
+            olderStopReason = StopReason.USER,
+            persistedDetail = "shared-ending-detail",
+            persistedStopReason = StopReason.USER,
+        )
+        runStartupRecoveryAndAssertReconciled(
+            label = "matching-control",
+            sessionId = sessionId,
+            persisted = persisted,
+            recoveryStore = recoveryStore,
+            expectedBuilds = 0,
+        )
+    }
+
     private fun awaitBlockedOnDeleteLock(thread: Thread) {
         val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
         while (System.nanoTime() < deadline) {

@@ -1253,7 +1253,12 @@ class SessionController internal constructor(
         val targetState = reportBuilder.targetEndedStateOf(snapshot)
         val validOrAligned = reportBuilder.hasValidArtifacts(snapshot, expectedState = targetState, knownVideoOutcome = outcome) ||
             reportBuilder.alignReportWith(snapshot)
-        if (validOrAligned) {
+        val reportCoversRecord = validOrAligned && (
+            snapshot.state != SessionState.INCOMPLETE ||
+                snapshot.reportFailure == null ||
+                existingReportCoversRecord(snapshot)
+            )
+        if (reportCoversRecord) {
             completeSession(sessionId, knownVideoOutcome = outcome)
             if (retryExplicitly) notifyChanged()
         } else {
