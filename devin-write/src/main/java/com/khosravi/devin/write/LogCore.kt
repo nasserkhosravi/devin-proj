@@ -1,14 +1,19 @@
 package com.khosravi.devin.write
 
 import android.content.ContentProviderClient
+import android.content.ContentUris
+import android.content.ContentValues
 import android.content.Context
 import android.net.Uri
 import android.os.DeadObjectException
+import android.os.Looper
 import android.os.RemoteException
 import android.os.TransactionTooLargeException
 import android.util.Log
 import com.khosravi.devin.read.DevinUriHelper
 import com.khosravi.devin.write.api.DevinLogCore
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.runBlocking
 import java.util.Date
 
 internal class LogCore(
@@ -16,11 +21,19 @@ internal class LogCore(
     private val isEnable: Boolean,
     /** When set, logs are only sent to a trusted presenter; checked each time a provider client is acquired. */
     private val presenterVerifier: PresenterVerifier? = null,
+    private val authority: String? = null,
+    private val mirror: LogCore? = null,
 ) : DevinLogCore {
 
     private val appId = appContext.packageName
 
-    private val asyncLogWriter = AsyncLogWriter(::bulkInsertLogs, ::droppedLogsNotice)
+    private val logUri by lazy {
+        DevinUriHelper.getLogListUri().let { uri ->
+            authority?.let { uri.buildUpon().authority(it).build() } ?: uri
+        }
+    }
+
+    private val asyncLogWriter by lazy { AsyncLogWriter(::bulkInsertLogs, ::droppedLogsNotice) }
 
     private val providerClientLock = Any()
 
@@ -44,10 +57,18 @@ internal class LogCore(
         metaIndex: Pair<String, String>?
     ): Uri? {
         if (isEnable.not()) return null
-        val uri = DevinUriHelper.getLogListUri()
         val values = PendingLog(tag, value, typeId, meta, content, metaIndex, Date()).toContentValues()
-        return withProviderClient(uri, onFailure = null) { it.insert(uri, values) }
+        val local = onStoreThread { insert(values) }
+        val remote = mirror?.bestEffort { insert(values) }
+        return when {
+            local == null -> remote
+            remote == null -> local
+            else -> local.buildUpon().appendQueryParameter(MIRRORED_LOG_ID, remote.lastPathSegment).build()
+        }
     }
+
+    private fun insert(values: ContentValues): Uri? =
+        withProviderClient(logUri, onFailure = null) { it.insert(logUri, values) }
 
     /**
      * Same as [insertLog], but only queues the log and returns, so it is safe on the main thread. Queued logs are
@@ -74,14 +95,18 @@ internal class LogCore(
     }
 
     private fun bulkInsertLogs(logs: List<PendingLog>) {
-        val uri = DevinUriHelper.getLogListUri()
         val values = Array(logs.size) { logs[it].toContentValues() }
-        withProviderClient(uri, onFailure = 0) { client ->
+        insertBatch(values)
+        mirror?.bestEffort { insertBatch(values) }
+    }
+
+    private fun insertBatch(values: Array<ContentValues>) {
+        withProviderClient(logUri, onFailure = 0) { client ->
             try {
-                client.bulkInsert(uri, values)
+                client.bulkInsert(logUri, values)
             } catch (e: TransactionTooLargeException) {
                 // Only when the batch has large payloads: send them one by one instead of losing the batch.
-                values.count { client.insert(uri, it) != null }
+                values.count { client.insert(logUri, it) != null }
             }
         }
     }
@@ -103,7 +128,39 @@ internal class LogCore(
 
         val fTag = if (tag.isNullOrEmpty()) LoggerImpl.LOG_TAG_UNTAG else tag
         val values = DevinContentProvider.contentValueLog(appId, fTag, value, typeId, meta, content, null)
-        return withProviderClient(itemId, onFailure = 0) { it.update(itemId, values, null, null) }
+        if (mirror != null && itemId.authority == mirror.logUri.authority) {
+            return mirror.bestEffort { update(itemId, values) } ?: DevinLogCore.FLAG_OPERATION_FAILED
+        }
+        if (itemId.authority != logUri.authority) return DevinLogCore.FLAG_OPERATION_FAILED
+        val result = onStoreThread { update(itemId, values) }
+        itemId.getQueryParameter(MIRRORED_LOG_ID)?.toLongOrNull()?.let { mirroredId ->
+            mirror?.bestEffort {
+                update(ContentUris.withAppendedId(logUri, mirroredId), values)
+            }
+        }
+        return result
+    }
+
+    // In-process provider methods run on the calling thread. Room requires a worker thread,
+    // including for the synchronous write made by the uncaught-exception handler.
+    private fun <T> onStoreThread(action: () -> T): T =
+        if (authority != null && Looper.myLooper() == Looper.getMainLooper()) {
+            runBlocking(Dispatchers.IO) { action() }
+        } else {
+            action()
+        }
+
+    private fun update(uri: Uri, values: ContentValues): Int =
+        withProviderClient(uri, onFailure = 0) { it.update(uri, values, null, null) }
+
+    private inline fun <T> bestEffort(action: LogCore.() -> T): T? = try {
+        action()
+    } catch (e: IllegalArgumentException) {
+        Log.w(TAG, "Mirrored presenter is unavailable", e)
+        null
+    } catch (e: SecurityException) {
+        Log.w(TAG, "Mirrored presenter is inaccessible", e)
+        null
     }
 
     override fun isEnable(): Boolean = this.isEnable
@@ -159,6 +216,7 @@ internal class LogCore(
     }
 
     companion object {
+        private const val MIRRORED_LOG_ID = "mirroredLogId"
         private const val TAG = "DevinLogCore"
         private const val TAG_DROPPED_LOGS = "devin_dropped_logs"
         private const val VALUE_DROPPED_LOGS_META_TYPE = "dropped_logs"

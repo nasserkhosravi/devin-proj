@@ -23,7 +23,13 @@ import java.io.File
 import java.util.Date
 
 
-class DevinContentProvider : ContentProvider() {
+open class DevinContentProvider : ContentProvider() {
+
+    internal open fun providerAuthority(context: Context): String = AUTHORITY
+
+    internal open fun database(context: Context): DevinDB = DevinDB.getInstance(context)
+
+    internal open fun contentDirectory(context: Context): File = context.filesDir
 
     override fun onCreate(): Boolean {
         return true
@@ -48,13 +54,13 @@ class DevinContentProvider : ContentProvider() {
                     itemCount = itemCount,
                     msl1 = uri.getMsl1()
                 )
-                return DevinDB.getInstance(context).logDao().rawQuery(query)
+                return database(context).logDao().rawQuery(query)
             }
 
             uri.getLogId()?.let {
                 try {
                     val id = it.toLong()
-                    return DevinDB.getInstance(context).logDao().getLog(id)
+                    return database(context).logDao().getLog(id)
                 } catch (e: Exception) {
                     return null
                 }
@@ -74,12 +80,12 @@ class DevinContentProvider : ContentProvider() {
     }
 
     private fun getLogListByTagAsCursor(context: Context, clientId: String, tag: String) =
-        DevinDB.getInstance(context).logDao().getAllLogsByTagAsCursor(clientId, tag)
+        database(context).logDao().getAllLogsByTagAsCursor(clientId, tag)
 
-    private fun getLogListCursor(context: Context, clientId: String) = DevinDB.getInstance(context).logDao()
+    private fun getLogListCursor(context: Context, clientId: String) = database(context).logDao()
         .getAllAsCursor(clientId)
 
-    private fun getClientListCursor(context: Context) = DevinDB.getInstance(context).clientDao().getAllAsCursor()
+    private fun getClientListCursor(context: Context) = database(context).clientDao().getAllAsCursor()
 
     private fun buildSelectLogQuery(
         projection: Array<out String>?,
@@ -129,7 +135,7 @@ class DevinContentProvider : ContentProvider() {
         val context = context ?: return null
         if (!uri.isDevinScope()) return null
 
-        val instance = DevinDB.getInstance(context)
+        val instance = database(context)
         if (uri.isLogPath()) {
             val logTable = values?.readAsNewLogTable() ?: return null
             val id: Long = instance.logDao().insert(logTable)
@@ -139,7 +145,7 @@ class DevinContentProvider : ContentProvider() {
             }
             writeContentFileIfItsPossible(values, context, logTable.clientId, id)
             context.contentResolver.notifyChange(
-                DevinUriHelper.getLogChangeUri(id, logTable.clientId, logTable.tag),
+                uri.logChangeUri(id, logTable.clientId, logTable.tag),
                 null,
             )
             return ContentUris.withAppendedId(uri, id).apply {
@@ -169,7 +175,7 @@ class DevinContentProvider : ContentProvider() {
         if (!uri.isDevinScope() || !uri.isLogPath()) return super.bulkInsert(uri, values)
         if (values.isEmpty()) return 0
 
-        val instance = DevinDB.getInstance(context)
+        val instance = database(context)
         val inserted = ArrayList<Pair<Long, LogTable>>(values.size)
         instance.runInTransaction {
             for (value in values) {
@@ -185,11 +191,11 @@ class DevinContentProvider : ContentProvider() {
         inserted.forEachIndexed { index, (id, logTable) ->
             writeContentFileIfItsPossible(values[index], context, logTable.clientId, id)
         }
-        notifyLatestLogPerTag(context, inserted)
+        notifyLatestLogPerTag(context, uri, inserted)
         return inserted.size
     }
 
-    private fun notifyLatestLogPerTag(context: Context, inserted: List<Pair<Long, LogTable>>) {
+    private fun notifyLatestLogPerTag(context: Context, uri: Uri, inserted: List<Pair<Long, LogTable>>) {
         val latestPerTag = LinkedHashMap<Pair<String, String>, Long>()
         for ((id, logTable) in inserted) {
             latestPerTag[logTable.clientId to logTable.tag] = id
@@ -197,7 +203,7 @@ class DevinContentProvider : ContentProvider() {
         // Ascending id, so observers that keep the last change per group end on the newest log.
         val changeUris = latestPerTag.entries
             .sortedBy { it.value }
-            .map { (key, id) -> DevinUriHelper.getLogChangeUri(id, key.first, key.second) }
+            .map { (key, id) -> uri.logChangeUri(id, key.first, key.second) }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             context.contentResolver.notifyChange(changeUris, null, 0)
         } else {
@@ -213,7 +219,7 @@ class DevinContentProvider : ContentProvider() {
     ) {
         val rawData = values.getAsByteArray(DevinPersistenceFlagsApi.KEY_CONTENT)
         if (rawData != null) {
-            val clientDir = File(context.filesDir, "$clientId/$logId")
+            val clientDir = File(contentDirectory(context), "$clientId/$logId")
             if (!clientDir.exists()) {
                 if (!clientDir.mkdirs()) {
                     Log.e(TAG, "Error in creating content dir")
@@ -233,12 +239,12 @@ class DevinContentProvider : ContentProvider() {
         if (!uri.isDevinScope()) return FLAG_OPERATION_FAILED
         if (uri.isLogPath()) {
             val clientId = uri.getQueryParameter(KEY_CLIENT_ID) ?: return FLAG_OPERATION_FAILED
-            DevinDB.getInstance(context).logDao()
+            database(context).logDao()
                 .removeLogs(clientId)
             return FLAG_OPERATION_SUCCESS
         }
         if (uri.isClientPath()) {
-            DevinDB.getInstance(context).clientDao()
+            database(context).clientDao()
                 .nukeTable()
             return FLAG_OPERATION_SUCCESS
         }
@@ -254,11 +260,11 @@ class DevinContentProvider : ContentProvider() {
         if (uri.isLogPath()) {
             val id = uri.lastPathSegment?.toLongOrNull() ?: return FLAG_OPERATION_FAILED
             val logTable = values?.readAsNewLogTable(id) ?: return FLAG_OPERATION_FAILED
-            DevinDB.getInstance(context).logDao()
+            database(context).logDao()
                 .update(logTable)
             writeContentFileIfItsPossible(values, context, logTable.clientId, logTable.id)
             context.contentResolver.notifyChange(
-                DevinUriHelper.getLogChangeUri(id, logTable.clientId, logTable.tag),
+                uri.logChangeUri(id, logTable.clientId, logTable.tag),
                 null,
             )
             return FLAG_OPERATION_SUCCESS
@@ -370,7 +376,10 @@ class DevinContentProvider : ContentProvider() {
     }
 
 
-    private fun Uri.isDevinScope() = authority == AUTHORITY && scheme == SCHEME
+    private fun Uri.logChangeUri(id: Long, clientId: String, tag: String): Uri =
+        DevinUriHelper.getLogChangeUri(id, clientId, tag).buildUpon().authority(authority).build()
+
+    private fun Uri.isDevinScope() = scheme == SCHEME && context?.let { authority == providerAuthority(it) } == true
     private fun Uri.isLogPath() = pathSegments.firstOrNull() == TABLE_LOG
     private fun Uri.isClientPath() = pathSegments.firstOrNull() == TABLE_CLIENT
     private fun Uri.getLogId() = getQueryParameter(LogTable.COLUMN_ID)

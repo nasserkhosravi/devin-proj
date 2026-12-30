@@ -1,6 +1,12 @@
 # Changelog
 **Write module:**
 
+## 4.7.0
+- Add an optional in-app log store (`InAppStoreConfig`, `DevinInAppContentProvider`) that keeps logs in the client app's own storage, with optional mirroring to a presenter. Opt in with the new `DevinTool.init(..., inAppStore = ...)` overload.
+- Add age/count based retention (and periodic vacuum) for the in-app store.
+- Add `DevinTool.prepareLogReport(LogReportPreset)` to build a share chooser with a zip of the app's logs (`DevinReportFileProvider`). Returns `null` in no-op.
+- Logs can now be kept without a presenter installed when the in-app store is enabled.
+
 ## 4.6.0
 - Add structured log fields (`meta: Map` overloads)
 - Add `TrustedPresenter` to restrict which presenter receives an app's logs
