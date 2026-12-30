@@ -12,7 +12,11 @@ With the real `devin-write` dependency, declare these providers inside the
     android:name="com.khosravi.devin.write.DevinReportFileProvider"
     android:authorities="${applicationId}.devin.reports"
     android:exported="false"
-    android:grantUriPermissions="true" />
+    android:grantUriPermissions="true">
+    <meta-data
+        android:name="android.support.FILE_PROVIDER_PATHS"
+        android:resource="@xml/devin_report_paths" />
+</provider>
 ```
 
 Initialize before logging. Set `mirrorToPresenter = false` to keep logs only

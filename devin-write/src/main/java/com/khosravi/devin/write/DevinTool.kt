@@ -183,6 +183,21 @@ class DevinTool private constructor(
                     provider.name == DevinInAppContentProvider::class.java.name && !provider.exported) {
                     "Declare DevinInAppContentProvider with authority $authority and android:exported=false"
                 }
+                val reportAuthority = DevinReportFileProvider.authority(appContext)
+                val reportProvider = appContext.packageManager.resolveContentProvider(
+                    reportAuthority,
+                    PackageManager.GET_META_DATA,
+                )
+                check(
+                    reportProvider?.packageName == packageName &&
+                        reportProvider.name == DevinReportFileProvider::class.java.name &&
+                        !reportProvider.exported &&
+                        reportProvider.grantUriPermissions &&
+                        reportProvider.metaData?.containsKey(DevinReportFileProvider.META_DATA_FILE_PROVIDER_PATHS) == true
+                ) {
+                    "Declare DevinReportFileProvider with authority $reportAuthority, android:exported=false, " +
+                        "android:grantUriPermissions=true, and ${DevinReportFileProvider.META_DATA_FILE_PROVIDER_PATHS} meta-data"
+                }
                 authority
             }
             val registrationUri = DevinUriHelper.getClientListUri()

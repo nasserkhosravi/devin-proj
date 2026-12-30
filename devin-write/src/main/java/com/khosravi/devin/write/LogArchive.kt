@@ -4,6 +4,7 @@ import android.database.Cursor
 import android.icu.text.SimpleDateFormat
 import android.icu.util.ULocale
 import android.util.JsonWriter
+import androidx.annotation.RestrictTo
 import com.khosravi.devin.write.room.LogTable
 import org.json.JSONArray
 import org.json.JSONException
@@ -15,6 +16,7 @@ import java.util.zip.ZipEntry
 import java.util.zip.ZipOutputStream
 
 /** Devin's per-tag export format. A null tag requests the full index. */
+@RestrictTo(RestrictTo.Scope.LIBRARY_GROUP)
 object LogArchive {
     fun write(
         destination: File,

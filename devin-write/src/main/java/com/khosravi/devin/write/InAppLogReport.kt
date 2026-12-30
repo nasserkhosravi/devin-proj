@@ -30,7 +30,7 @@ internal object InAppLogReport {
                 .put("withSeparationTagFiles", true)
                 .put("upToDaysNumber", preset.upToDays ?: JSONObject.NULL)
             LogArchive.write(
-                file, tags.ifEmpty { readTags(db, appId) }, tags.isEmpty(),
+                file, tags.ifEmpty { readTags(db, appId, from) }, tags.isEmpty(),
                 appId, context.packageManager.getPackageInfo(appId, 0).versionName.orEmpty(),
                 config, query = { tag ->
                     val args = mutableListOf<Any>(appId)
@@ -46,7 +46,7 @@ internal object InAppLogReport {
                     )
                 },
             )
-            val uri = FileProvider.getUriForFile(context, "$appId.devin.reports", file)
+            val uri = FileProvider.getUriForFile(context, DevinReportFileProvider.authority(context), file)
             return Intent.createChooser(Intent(Intent.ACTION_SEND).apply {
                 type = "application/zip"
                 putExtra(Intent.EXTRA_STREAM, uri)
@@ -59,12 +59,21 @@ internal object InAppLogReport {
         }
     }
 
-    private fun readTags(db: SupportSQLiteDatabase, appId: String): Set<String> =
-        db.query(
+    private fun readTags(db: SupportSQLiteDatabase, appId: String, from: Long?): Set<String> {
+        val args = mutableListOf<Any>(appId)
+        val where = buildString {
+            append("${LogTable.COLUMN_CLIENT_ID} = ?")
+            from?.let {
+                append(" AND ${LogTable.COLUMN_DATE} >= ?")
+                args.add(it)
+            }
+        }
+        return db.query(
             "SELECT DISTINCT ${LogTable.COLUMN_TAG} FROM ${LogTable.TABLE_NAME} " +
-                "WHERE ${LogTable.COLUMN_CLIENT_ID} = ? ORDER BY ${LogTable.COLUMN_TAG}",
-            arrayOf(appId),
+                "WHERE $where ORDER BY ${LogTable.COLUMN_TAG}",
+            args.toTypedArray(),
         ).use { cursor ->
             buildSet { while (cursor.moveToNext()) add(cursor.getString(0)) }
         }
+    }
 }

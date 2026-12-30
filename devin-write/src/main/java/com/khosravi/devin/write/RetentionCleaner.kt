@@ -1,6 +1,7 @@
 package com.khosravi.devin.write
 
 import android.util.Log
+import androidx.annotation.RestrictTo
 import androidx.sqlite.db.SupportSQLiteDatabase
 import com.khosravi.devin.write.room.ClientTable
 import com.khosravi.devin.write.room.LogTable
@@ -19,6 +20,7 @@ import java.util.concurrent.TimeUnit
  * from there. The file sweep and `VACUUM` are best-effort and only log, since the next trim
  * retries them.
  */
+@RestrictTo(RestrictTo.Scope.LIBRARY_GROUP)
 class RetentionCleaner(
     private val db: SupportSQLiteDatabase,
     private val filesDir: File,
