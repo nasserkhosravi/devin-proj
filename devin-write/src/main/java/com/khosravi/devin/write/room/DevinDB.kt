@@ -14,17 +14,20 @@ abstract class DevinDB : RoomDatabase() {
 
     companion object {
         private var sInstance: DevinDB? = null
+        private var inAppInstance: DevinDB? = null
         private const val DB_NAME = "db_devin"
 
         @Synchronized
-        fun getInstance(context: Context): DevinDB {
-            if (sInstance == null) {
+        internal fun getInAppInstance(context: Context): DevinDB =
+            inAppInstance ?: create(context, "db_devin_in_app").also { inAppInstance = it }
 
-                sInstance = Room.databaseBuilder(context.applicationContext, DevinDB::class.java, DB_NAME)
-                    .fallbackToDestructiveMigration()
-                    .build()
-            }
-            return sInstance!!
-        }
+        @Synchronized
+        fun getInstance(context: Context): DevinDB =
+            sInstance ?: create(context, DB_NAME).also { sInstance = it }
+
+        private fun create(context: Context, name: String): DevinDB =
+            Room.databaseBuilder(context.applicationContext, DevinDB::class.java, name)
+                .fallbackToDestructiveMigration()
+                .build()
     }
 }

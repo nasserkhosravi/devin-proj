@@ -1,6 +1,7 @@
 package com.khosravi.devin.write
 
 import android.content.Context
+import android.content.Intent
 import com.khosravi.devin.api.DevinImageLogger
 import com.khosravi.devin.api.DevinLogger
 import com.khosravi.devin.write.api.DevinLogCore
@@ -25,6 +26,8 @@ class DevinTool private constructor(
     fun connectPlugin(action: (logCore: DevinLogCore) -> Unit) {
         //no impl
     }
+
+    suspend fun prepareLogReport(preset: LogReportPreset): Intent? = null
 
     /**
      * Builds the [JSONObject] passed as `presenterConfig` to [DevinTool.init]. Keep this class's
@@ -91,6 +94,16 @@ class DevinTool private constructor(
         }
 
         fun init(context: Context, isEnable: Boolean?, presenterConfig: JSONObject?, trustedPresenters: List<TrustedPresenter>) {
+            //no impl
+        }
+
+        fun init(
+            context: Context,
+            isEnable: Boolean? = null,
+            presenterConfig: JSONObject? = null,
+            trustedPresenters: List<TrustedPresenter> = emptyList(),
+            inAppStore: InAppStoreConfig?,
+        ) {
             //no impl
         }
 
