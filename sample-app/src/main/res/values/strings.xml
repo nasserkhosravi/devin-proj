@@ -6,4 +6,5 @@
     <string name="with_throwable">with throwable</string>
     <string name="fetch_image">Fetch image</string>
     <string name="field_log_count">log count</string>
+    <string name="save_in_app_logs">Save in-app logs</string>
 </resources>
