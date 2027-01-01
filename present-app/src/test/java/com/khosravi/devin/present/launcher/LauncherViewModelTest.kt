@@ -43,7 +43,7 @@ class LauncherViewModelTest {
 
     private fun selectClient() = CacheRepository(app).setSelectedClientId(ClientData(CLIENT, null))
 
-    private fun newViewModel() = LauncherViewModel(app, CacheRepository(app), repository, DeeplinkScanner(app))
+    private fun newViewModel() = LauncherViewModel(app, CacheRepository(app), repository, DeeplinkScanner(app), HomeScreenShortcuts(app))
 
     /** A ViewModel for the selected client whose saved launches have loaded. */
     private fun loadedViewModel(): LauncherViewModel {
@@ -189,7 +189,10 @@ class LauncherViewModelTest {
         val vm = loadedViewModel()
 
         vm.edit(a)
-        assertEquals(LauncherUiState(deeplink = "app://a", extraKey = "k", extraValue = "{}", editingId = a.id), vm.state.value.copy(entries = emptyList(), suggestions = emptyList()))
+        assertEquals(
+            LauncherUiState(deeplink = "app://a", extraKey = "k", extraValue = "{}", editingId = a.id, clientId = CLIENT),
+            vm.state.value.copy(entries = emptyList(), suggestions = emptyList()),
+        )
         vm.onDeeplinkChange("app://a2")
         vm.launch(activity)
         idleUntil { vm.state.value.entries.first().input.deeplink == "app://a2" }

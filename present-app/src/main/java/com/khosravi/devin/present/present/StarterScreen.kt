@@ -106,7 +106,11 @@ fun StarterScreen(
                     verticalArrangement = Arrangement.spacedBy(MaterialTheme.spacing.small),
                 ) {
                     items(clients, key = { it.packageId }) { client ->
-                        ClientCard(client = client, info = clientInfo[client.packageId], onClick = { onClientClick(client) })
+                        ClientCard(
+                            client = client,
+                            info = clientInfo[client.packageId],
+                            onClick = { onClientClick(client) },
+                        )
                     }
                 }
             }

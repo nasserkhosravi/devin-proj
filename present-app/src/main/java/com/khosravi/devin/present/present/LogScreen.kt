@@ -24,6 +24,7 @@ import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
@@ -228,6 +229,9 @@ fun LogScreen(
                     IconButton(onClick = onRefresh) {
                         Icon(painterResource(R.drawable.baseline_refresh_24), contentDescription = stringResource(R.string.menu_refresh))
                     }
+                    IconButton(onClick = onOpenLauncher) {
+                        Icon(Icons.Default.PlayArrow, contentDescription = stringResource(R.string.menu_launcher))
+                    }
                     IconButton(onClick = { overflowOpen = true }) {
                         Icon(Icons.Default.MoreVert, contentDescription = "More options")
                     }
@@ -247,10 +251,6 @@ fun LogScreen(
                         DropdownMenuItem(text = { Text(stringResource(R.string.menu_action_toggle_theme)) }, onClick = {
                             overflowOpen = false
                             onToggleTheme()
-                        })
-                        DropdownMenuItem(text = { Text(stringResource(R.string.menu_launcher)) }, onClick = {
-                            overflowOpen = false
-                            onOpenLauncher()
                         })
                         DropdownMenuItem(text = { Text(stringResource(R.string.menu_settings)) }, onClick = {
                             overflowOpen = false
