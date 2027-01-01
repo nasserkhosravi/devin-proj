@@ -1,12 +1,15 @@
 package com.khosravi.sample.devin
 
 import android.content.Intent
+import android.net.Uri
 import android.os.Bundle
 import android.util.Log
 import android.view.LayoutInflater
 import android.widget.ArrayAdapter
 import android.widget.Toast
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
+import androidx.core.content.IntentCompat
 import androidx.core.net.toUri
 import coil.load
 import coil.request.ErrorResult
@@ -15,12 +18,40 @@ import coil.request.SuccessResult
 import com.google.android.material.snackbar.Snackbar
 import com.khosravi.devin.api.DevinLogger
 import com.khosravi.devin.write.DevinTool
+import com.khosravi.devin.write.InAppStoreConfig
+import com.khosravi.devin.write.LogReportPreset
 import com.khosravi.devin.write.api.DevinLogCore
 import com.khosravi.sample.devin.databinding.ActivitySampleBinding
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.MainScope
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 class SampleActivity : AppCompatActivity(), CoroutineScope by MainScope() {
+
+    private var pendingReportUri: Uri? = null
+
+    private val saveReportLauncher = registerForActivityResult(
+        ActivityResultContracts.CreateDocument("application/octet-stream")
+    ) { destUri ->
+        val sourceUri = pendingReportUri
+        pendingReportUri = null
+        if (destUri == null || sourceUri == null) return@registerForActivityResult
+        launch {
+            val saved = withContext(Dispatchers.IO) {
+                runCatching {
+                    contentResolver.openInputStream(sourceUri)?.use { input ->
+                        contentResolver.openOutputStream(destUri)?.use { output ->
+                            input.copyTo(output)
+                        }
+                    } != null
+                }.getOrDefault(false)
+            }
+            val message = if (saved) "Saved in-app logs" else "Failed to save in-app logs"
+            Toast.makeText(this@SampleActivity, message, Toast.LENGTH_SHORT).show()
+        }
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -33,7 +64,8 @@ class SampleActivity : AppCompatActivity(), CoroutineScope by MainScope() {
                 .logPassword("12346")
                 .putNotificationWhitelistGroup("Errors", DevinLogCore.getUncaughtExceptionTag(), color = "#CC0000")
                 .setNotificationUncategorizedGroup("Others")
-                .build()
+                .build(),
+            inAppStore = InAppStoreConfig(),
         )
 
         val devinTool: DevinTool? = DevinTool.get()
@@ -101,6 +133,34 @@ class SampleActivity : AppCompatActivity(), CoroutineScope by MainScope() {
             } catch (e: Exception) {
                 e.printStackTrace()
                 Toast.makeText(this, "Exception, maybe not a valid URL", Toast.LENGTH_SHORT).show()
+            }
+        }
+
+        binding.btnSaveInAppLogs.setOnClickListener {
+            binding.btnSaveInAppLogs.isEnabled = false
+            launch {
+                try {
+                    // Empty tagWhitelist includes all tags and the index.
+                    val preset = LogReportPreset(upToDays = 1)
+                    val chooser = devinTool.prepareLogReport(preset)
+                    val sendIntent = chooser?.let {
+                        IntentCompat.getParcelableExtra(it, Intent.EXTRA_INTENT, Intent::class.java)
+                    }
+                    val reportUri = sendIntent?.let {
+                        IntentCompat.getParcelableExtra(it, Intent.EXTRA_STREAM, Uri::class.java)
+                    }
+                    if (reportUri != null && !isFinishing && !isDestroyed) {
+                        pendingReportUri = reportUri
+                        saveReportLauncher.launch("devin-in-app-logs-${System.currentTimeMillis()}.jsonl")
+                    } else if (chooser == null) {
+                        Toast.makeText(this@SampleActivity, "Log report is not available", Toast.LENGTH_SHORT).show()
+                    }
+                } catch (e: Exception) {
+                    Log.e("SampleActivity", "Failed to prepare log report", e)
+                    Toast.makeText(this@SampleActivity, "Failed to prepare log report", Toast.LENGTH_SHORT).show()
+                } finally {
+                    binding.btnSaveInAppLogs.isEnabled = true
+                }
             }
         }
 
