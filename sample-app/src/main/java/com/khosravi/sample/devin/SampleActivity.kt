@@ -33,7 +33,7 @@ class SampleActivity : AppCompatActivity(), CoroutineScope by MainScope() {
     private var pendingReportUri: Uri? = null
 
     private val saveReportLauncher = registerForActivityResult(
-        ActivityResultContracts.CreateDocument("application/zip")
+        ActivityResultContracts.CreateDocument("application/octet-stream")
     ) { destUri ->
         val sourceUri = pendingReportUri
         pendingReportUri = null
@@ -151,7 +151,7 @@ class SampleActivity : AppCompatActivity(), CoroutineScope by MainScope() {
                     }
                     if (reportUri != null && !isFinishing && !isDestroyed) {
                         pendingReportUri = reportUri
-                        saveReportLauncher.launch("devin-in-app-logs-${System.currentTimeMillis()}.zip")
+                        saveReportLauncher.launch("devin-in-app-logs-${System.currentTimeMillis()}.jsonl")
                     } else if (chooser == null) {
                         Toast.makeText(this@SampleActivity, "Log report is not available", Toast.LENGTH_SHORT).show()
                     }
