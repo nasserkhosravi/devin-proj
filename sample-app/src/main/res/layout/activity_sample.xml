@@ -93,6 +93,13 @@
         </LinearLayout>
 
         <Button
+            android:id="@+id/btn_save_in_app_logs"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="8dp"
+            android:text="@string/save_in_app_logs" />
+
+        <Button
             android:id="@+id/btn_go_to_http_sample"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
